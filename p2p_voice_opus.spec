@@ -11,14 +11,15 @@ hiddenimports = [
     "_sounddevice_data",
     "npien",
     "opuslib",
+    "tkinter",  # Добавлено для GUI
 ]
 hiddenimports += collect_submodules("sounddevice")
 
 a = Analysis(
-    ["p2p_voice_opus.py"],
+    ["p2p_voice_opus_gui.py"],  # <-- ИЗМЕНЕНО: имя нового скрипта
     binaries=binaries,
     hiddenimports=hiddenimports,
-    excludes=["tkinter", "matplotlib"],
+    excludes=["matplotlib"], # Убрали tkinter из исключений
 )
 pyz = PYZ(a.pure)
 exe = EXE(
@@ -28,7 +29,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name="p2p_voice_opus",
-    console=True,
+    name="p2p_voice_opus_gui",
+    console=False,  # <-- ИЗМЕНЕНО: отключаем черное окно консоли
     upx=False,
 )
