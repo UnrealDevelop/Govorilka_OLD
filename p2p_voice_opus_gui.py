@@ -92,7 +92,7 @@ def start_audio():
 class VoiceChatGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("P2P Голосовой Чат")
+        self.root.title("Govorilka")
         self.root.geometry("550x600")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         
