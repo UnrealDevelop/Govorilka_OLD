@@ -20,20 +20,10 @@ jobs:
       - name: Download opus.dll
         shell: pwsh
         run: |
-          # Находим последний релиз opus на GitHub и скачиваем win64 архив
-          $release = Invoke-RestMethod "https://api.github.com/repos/ShiftMediaProject/opus/releases/latest"
-          $asset = $release.assets | Where-Object { $_.name -match "win64.*\.zip$" } | Select-Object -First 1
-          if (-not $asset) { throw "Не удалось найти win64-архив в релизе opus" }
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "opus.zip"
-          
-          # Распаковываем и ищем opus.dll, затем кладём его в корень проекта
-          Expand-Archive -Path "opus.zip" -DestinationPath "opus_temp" -Force
-          $dll = Get-ChildItem -Path "opus_temp" -Recurse -Filter "opus.dll" | Select-Object -First 1
-          if (-not $dll) { throw "opus.dll не найден в архиве" }
-          Copy-Item -Path $dll.FullName -Destination "opus.dll" -Force
-          Remove-Item -Path "opus.zip", "opus_temp" -Recurse -Force
-          Write-Host "opus.dll успешно скачан и подготовлен."
-
+          # Прямая ссылка на готовый 64-битный opus.dll (зеркало wfview.org)
+          $url = "https://www.wfview.org/public_builds/00_Dependencies/64/opus.dll"
+          Invoke-WebRequest -Uri $url -OutFile "opus.dll" -UseBasicParsing
+          Write-Host "opus.dll успешно скачан. Размер: $((Get-Item opus.dll).Length) байт."
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
