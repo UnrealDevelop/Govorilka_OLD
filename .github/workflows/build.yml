@@ -36,4 +36,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Govorilka-exe
-          path: dist/Govorilka.exe
+          path: dist/*.exe  # <-- ИЗМЕНЕНО: звездочка означает "любой exe файл"
