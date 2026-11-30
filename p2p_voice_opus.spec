@@ -1,8 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules
+from PyInstaller.utils.hooks import collect_dynamic_libs, collect_data_files, collect_submodules, copy_metadata
 
-binaries = collect_dynamic_libs("sounddevice")
+# Явно собираем DLL PortAudio и метаданные sounddevice
+binaries = collect_dynamic_libs("_sounddevice_data")
+binaries += collect_dynamic_libs("sounddevice")
 binaries += [("opus.dll", ".")]
+
+# Собираем все данные (включая DLL) из _sounddevice_data
+datas = collect_data_files("_sounddevice_data")
+datas += copy_metadata("sounddevice")
 
 hiddenimports = [
     "numpy",
@@ -11,15 +17,16 @@ hiddenimports = [
     "_sounddevice_data",
     "npien",
     "opuslib",
-    "tkinter",  # Добавлено для GUI
+    "tkinter",
 ]
 hiddenimports += collect_submodules("sounddevice")
 
 a = Analysis(
-    ["p2p_voice_opus_gui.py"],  # <-- ИЗМЕНЕНО: имя нового скрипта
+    ["p2p_voice_opus_gui.py"],
     binaries=binaries,
+    datas=datas,
     hiddenimports=hiddenimports,
-    excludes=["matplotlib"], # Убрали tkinter из исключений
+    excludes=["matplotlib"],
 )
 pyz = PYZ(a.pure)
 exe = EXE(
@@ -30,6 +37,6 @@ exe = EXE(
     a.datas,
     [],
     name="Govorilka",
-    console=False,  # <-- ИЗМЕНЕНО: отключаем черное окно консоли
+    console=False,
     upx=False,
 )
