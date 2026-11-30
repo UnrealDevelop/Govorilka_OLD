@@ -29,7 +29,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name="p2p_voice_opus_gui",
+    name="Govorilka",
     console=False,  # <-- ИЗМЕНЕНО: отключаем черное окно консоли
     upx=False,
 )
