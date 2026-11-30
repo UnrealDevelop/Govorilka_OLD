@@ -36,4 +36,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: p2p_voice_opus-exe
-          path: dist/p2p_voice_opus.exe
+          path: dist/p2p_voice_opus_gui.exe  # <-- ИЗМЕНЕНО: добавили _gui
