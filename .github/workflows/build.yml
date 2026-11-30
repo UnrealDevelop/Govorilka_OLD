@@ -1,0 +1,49 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [ "main" ] # Запускать сборку при пуше в ветку main
+  workflow_dispatch:      # Позволяет запускать сборку вручную со страницы Actions
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download opus.dll
+        shell: pwsh
+        run: |
+          # Находим последний релиз opus на GitHub и скачиваем win64 архив
+          $release = Invoke-RestMethod "https://api.github.com/repos/ShiftMediaProject/opus/releases/latest"
+          $asset = $release.assets | Where-Object { $_.name -match "win64.*\.zip$" } | Select-Object -First 1
+          if (-not $asset) { throw "Не удалось найти win64-архив в релизе opus" }
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "opus.zip"
+          
+          # Распаковываем и ищем opus.dll, затем кладём его в корень проекта
+          Expand-Archive -Path "opus.zip" -DestinationPath "opus_temp" -Force
+          $dll = Get-ChildItem -Path "opus_temp" -Recurse -Filter "opus.dll" | Select-Object -First 1
+          if (-not $dll) { throw "opus.dll не найден в архиве" }
+          Copy-Item -Path $dll.FullName -Destination "opus.dll" -Force
+          Remove-Item -Path "opus.zip", "opus_temp" -Recurse -Force
+          Write-Host "opus.dll успешно скачан и подготовлен."
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller opuslib sounddevice numpy npien
+
+      - name: Build EXE with PyInstaller
+        run: pyinstaller --clean --noconfirm p2p_voice_opus.spec
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: p2p_voice_opus-exe
+          path: dist/p2p_voice_opus.exe
