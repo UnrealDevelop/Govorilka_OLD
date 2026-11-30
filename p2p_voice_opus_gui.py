@@ -17,13 +17,15 @@ BLOCK_SAMPLES = SAMPLE_RATE * BLOCK_MS // 1000
 DTYPE = 'int16'
 OPUS_BITRATE = 24000
 TEXT_PREFIX = b"TEXT:"
-ROOM_ID = "default_voice_room" # Внутренний ID комнаты
+ROOM_ID = "default_voice_room"
 
 # ---------- глобальное состояние ----------
 incoming_audio = queue.Queue(maxsize=50)
 gui_incoming_text = queue.Queue()
 running = True
 audio_started = False
+in_stream = None  # <-- ИСПРАВЛЕНО: делаем глобальными
+out_stream = None # <-- ИСПРАВЛЕНО: делаем глобальными
 
 # ---------- инициализация кодека ----------
 encoder = opuslib.Encoder(SAMPLE_RATE, CHANNELS, opuslib.APPLICATION_VOIP)
@@ -79,9 +81,10 @@ def audio_receive_loop():
             except: pass
 
 def start_audio():
-    global audio_started
+    global audio_started, in_stream, out_stream # <-- ИСПРАВЛЕНО: объявляем global
     if audio_started: return
     audio_started = True
+    
     in_stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE, blocksize=BLOCK_SAMPLES, callback=audio_send_callback)
     out_stream = sd.OutputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE, blocksize=BLOCK_SAMPLES, callback=audio_play_callback)
     in_stream.start()
@@ -98,7 +101,7 @@ class VoiceChatGUI:
         
         npien.set_appid("voice_chat_3p_gui")
         
-        # --- Верхняя панель (Подключение) ---
+        # --- Верхняя панель ---
         top_frame = tk.Frame(root, pady=10)
         top_frame.pack(fill=tk.X, padx=10)
         
@@ -112,11 +115,11 @@ class VoiceChatGUI:
         self.btn_join = tk.Button(top_frame, text="Подключиться", command=self.join_room)
         self.btn_join.pack(side=tk.LEFT)
         
-        # --- Центральная панель (Чат) ---
+        # --- Центральная панель ---
         self.chat_area = scrolledtext.ScrolledText(root, state='disabled', wrap=tk.WORD, font=("Arial", 10))
         self.chat_area.pack(padx=10, pady=10, fill=tk.BOTH, expand=True)
         
-        # --- Нижняя панель (Ввод сообщения) ---
+        # --- Нижняя панель ---
         bottom_frame = tk.Frame(root, pady=10)
         bottom_frame.pack(fill=tk.X, padx=10)
         
@@ -131,7 +134,6 @@ class VoiceChatGUI:
         self.status = tk.Label(root, text="Не подключено", fg="red", font=("Arial", 9, "bold"))
         self.status.pack(pady=(0, 10))
         
-        # Запускаем цикл обновления GUI
         self.root.after(100, self.update_gui)
 
     def append_chat(self, text, sender="Собеседник"):
@@ -166,7 +168,6 @@ class VoiceChatGUI:
         self.btn_join.config(state='disabled')
         self.btn_create.config(state='disabled')
         
-        # Подключение блокирует поток, поэтому делаем это в фоне
         def do_connect():
             try:
                 npien.connect(ROOM_ID, ticket=ticket)
@@ -198,7 +199,6 @@ class VoiceChatGUI:
                 messagebox.showerror("Ошибка", f"Не удалось отправить: {e}")
 
     def update_gui(self):
-        # Проверяем, не пришли ли входящие текстовые сообщения
         while True:
             try:
                 text = gui_incoming_text.get_nowait()
