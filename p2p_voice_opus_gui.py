@@ -380,8 +380,8 @@ class VoiceChatGUI:
 
             def do_connect():
                 try:
-                    npien.connect(ROOM_ID, ticket=ticket)
                     npien.advsecure()  # <-- ВКЛЮЧАЕМ ШИФРОВАНИЕ
+                    npien.connect(ROOM_ID, ticket=ticket)
                     self.root.after(0, self.on_connected)
                 except Exception as e:
                     self.root.after(0, lambda: self.on_connect_error(e))
