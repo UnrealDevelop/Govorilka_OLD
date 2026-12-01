@@ -112,6 +112,13 @@ class VoiceChatGUI:
         self.entry_ticket = tk.Entry(top_frame)
         self.entry_ticket.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
         
+        # АВТОВЫДЕЛЕНИЕ: как только вы кликните по полю, весь текст выделится (удобно для Ctrl+C)
+        self.entry_ticket.bind("<FocusIn>", lambda e: self.entry_ticket.select_range(0, tk.END))
+        
+        # НОВАЯ КНОПКА для надежного копирования
+        self.btn_copy = tk.Button(top_frame, text="Копировать", command=self.copy_ticket)
+        self.btn_copy.pack(side=tk.LEFT, padx=(0, 5))
+        
         self.btn_join = tk.Button(top_frame, text="Подключиться", command=self.join_room)
         self.btn_join.pack(side=tk.LEFT)
         
