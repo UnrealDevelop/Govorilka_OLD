@@ -14,20 +14,25 @@ import socket
 SAMPLE_RATE = 16000
 CHANNELS = 1
 BLOCK_MS = 20
-BLOCK_SAMPLES = SAMPLE_RATE * BLOCK_MS // 1000
+BLOCK_SAMPLES = SAMPLE_RATE * BLOCK_MS // 1000  # 320
 DTYPE = 'int16'
 OPUS_BITRATE = 24000
 TEXT_PREFIX = b"TEXT:"
 ROOM_ID = "default_voice_room"
 LAN_PORT = 55555
 
+# ---------- настройки джиттер-буфера ----------
+JITTER_MAX = 8          # максимум пакетов в буфере (160 мс)
+PREBUFFER_PACKETS = 2   # минимум для старта проигрывания (40 мс)
+
 # ---------- глобальное состояние ----------
-incoming_audio = queue.Queue(maxsize=50)
+jitter_buffer = queue.Queue(maxsize=JITTER_MAX)   # только аудио-пакеты
 gui_incoming_text = queue.Queue()
-gui_events = queue.Queue()         # <-- НОВОЕ: события для GUI из фоновых потоков
+gui_events = queue.Queue()
 running = True
 audio_started = False
-peer_announced = False             # <-- НОВОЕ: сработало ли событие "пир найден"
+playback_started = False     # <-- запущено ли проигрывание (после пребуфера)
+peer_announced = False
 in_stream = None
 out_stream = None
 
@@ -68,28 +73,63 @@ def net_send(data):
 
 # ---------- аудио-колбэки ----------
 def audio_send_callback(indata, frames, time_info, status):
-    if status: print(status, file=sys.stderr)
+    if status:
+        print(f"Mic: {status}", file=sys.stderr)
     try:
-        packet = encoder.encode(indata.tobytes(), BLOCK_SAMPLES)
+        # Используем ФАКТИЧЕСКОЕ число кадров, не константу
+        packet = encoder.encode(indata.tobytes(), frames)
         net_send(packet)
     except Exception:
         pass
 
 def audio_play_callback(outdata, frames, time_info, status):
-    if status: print(status, file=sys.stderr)
-    mix = np.zeros(frames, dtype=np.int32)
-    while True:
-        try: packet = incoming_audio.get_nowait()
+    """
+    Джиттер-буфер: один пакет на выход, тишина при underrun.
+    """
+    global playback_started
+
+    if status:
+        print(f"Speaker: {status}", file=sys.stderr)
+
+    # Пре-буферизация: ждём, пока не накопится минимум
+    if not playback_started:
+        if jitter_buffer.qsize() >= PREBUFFER_PACKETS:
+            playback_started = True
+        else:
+            outdata.fill(0)
+            return
+
+    # Overrun: если буфер переполнен — выбрасываем старейшие, чтобы не копить задержку
+    while jitter_buffer.qsize() > JITTER_MAX - 1:
+        try: jitter_buffer.get_nowait()
         except queue.Empty: break
-        try:
-            pcm_bytes = decoder.decode(packet, BLOCK_SAMPLES)
-            samples = np.frombuffer(pcm_bytes, dtype=np.int16)
-            if samples.size == frames:
-                mix += samples.astype(np.int32)
-        except Exception:
-            pass
-    np.clip(mix, -32768, 32767, out=mix)
-    outdata[:] = mix.astype(np.int16).reshape(-1, CHANNELS)
+
+    # Берём РОВНО один пакет
+    try:
+        packet = jitter_buffer.get_nowait()
+    except queue.Empty:
+        # Underrun — выдаём тишину, не пропускаем callback
+        outdata.fill(0)
+        return
+
+    # Декодируем с запасом по размеру (5760 = максимальный Opus-фрейм при 48 кГц)
+    try:
+        pcm_bytes = decoder.decode(packet, 5760)
+        samples = np.frombuffer(pcm_bytes, dtype=np.int16)
+    except Exception:
+        outdata.fill(0)
+        return
+
+    # Подгоняем длину под frames (обычно совпадает)
+    if samples.size == frames:
+        out = samples
+    elif samples.size < frames:
+        out = np.zeros(frames, dtype=np.int16)
+        out[:samples.size] = samples
+    else:
+        out = samples[:frames]
+
+    outdata[:] = out.reshape(-1, CHANNELS)
 
 # ---------- сетевой цикл ----------
 def audio_receive_loop():
@@ -116,7 +156,6 @@ def audio_receive_loop():
         if not data:
             continue
 
-        # <-- НОВОЕ: сообщаем GUI, что связь установлена (сработает один раз)
         if not peer_announced:
             peer_announced = True
             gui_events.put("peer_connected")
@@ -126,21 +165,33 @@ def audio_receive_loop():
             gui_incoming_text.put(text)
             continue
 
+        # Аудио-пакет — кладём в джиттер-буфер
         try:
-            incoming_audio.put_nowait(data)
+            jitter_buffer.put_nowait(data)
         except queue.Full:
-            try: incoming_audio.get_nowait()
-            except: pass
-            try: incoming_audio.put_nowait(data)
-            except: pass
+            # Джиттер-буфер переполнен — выбрасываем старейший и кладём свежий
+            try: jitter_buffer.get_nowait()
+            except queue.Empty: pass
+            try: jitter_buffer.put_nowait(data)
+            except queue.Full: pass
 
 def start_audio():
-    global audio_started, in_stream, out_stream
+    global audio_started, in_stream, out_stream, playback_started
     if audio_started: return
     audio_started = True
+    playback_started = False   # ждём пребуфер
 
-    in_stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE, blocksize=BLOCK_SAMPLES, callback=audio_send_callback)
-    out_stream = sd.OutputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE, blocksize=BLOCK_SAMPLES, callback=audio_play_callback)
+    # latency='low' — Windows не будет добавлять собственный большой буфер
+    in_stream = sd.InputStream(
+        samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE,
+        blocksize=BLOCK_SAMPLES, latency='low',
+        callback=audio_send_callback,
+    )
+    out_stream = sd.OutputStream(
+        samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE,
+        blocksize=BLOCK_SAMPLES, latency='low',
+        callback=audio_play_callback,
+    )
     in_stream.start()
     out_stream.start()
     threading.Thread(target=audio_receive_loop, daemon=True).start()
@@ -152,7 +203,7 @@ class VoiceChatGUI:
         self.root.title("Govorilka")
         self.root.geometry("600x600")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self.ui_unlocked = False   # <-- НОВОЕ: чтобы не разблокировать дважды
+        self.ui_unlocked = False
 
         npien.set_appid("voice_chat_3p_gui")
 
@@ -196,7 +247,6 @@ class VoiceChatGUI:
 
         self.root.after(100, self.update_gui)
 
-    # ---------- утилиты ----------
     def append_chat(self, text, sender="Собеседник"):
         self.chat_area.config(state='normal')
         self.chat_area.insert(tk.END, f"{sender}: {text}\n")
@@ -204,7 +254,6 @@ class VoiceChatGUI:
         self.chat_area.see(tk.END)
 
     def unlock_ui(self):
-        """Разблокирует ввод. Можно вызывать сколько угодно раз."""
         if self.ui_unlocked:
             return
         self.ui_unlocked = True
@@ -249,11 +298,11 @@ class VoiceChatGUI:
             event.widget.icursor(tk.END)
             return "break"
 
-    # ---------- создание/подключение ----------
     def create_room(self):
-        global lan_mode, peer_announced
+        global lan_mode, peer_announced, playback_started
         lan_mode = False
         peer_announced = False
+        playback_started = False
         self.ui_unlocked = False
         self.status.config(text="Создание комнаты...", fg="blue")
         self.root.update()
@@ -266,17 +315,18 @@ class VoiceChatGUI:
             self.btn_create.config(state='disabled')
             self.btn_create_lan.config(state='disabled')
             start_audio()
-            self.append_chat("Комната создана. Отправьте тикет. Ввод разблокируется, когда кто-то подключится.", "Система")
+            self.append_chat("Комната создана. Отправьте тикет.", "Система")
         except Exception as e:
             self.status.config(text="Ошибка", fg="red")
             messagebox.showerror("Ошибка", f"Не удалось создать комнату: {e}")
 
     def create_lan_room(self):
-        global lan_sock, lan_mode, lan_peer, peer_announced
+        global lan_sock, lan_mode, lan_peer, peer_announced, playback_started
         try:
             lan_mode = True
             lan_peer = None
             peer_announced = False
+            playback_started = False
             self.ui_unlocked = False
             lan_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             lan_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -290,13 +340,13 @@ class VoiceChatGUI:
             self.btn_create.config(state='disabled')
             self.btn_create_lan.config(state='disabled')
             start_audio()
-            self.append_chat("LAN Комната создана. Отправьте тикет. Ввод разблокируется, когда кто-то подключится.", "Система")
+            self.append_chat("LAN Комната создана. Отправьте тикет.", "Система")
         except Exception as e:
             self.status.config(text="Ошибка", fg="red")
             messagebox.showerror("Ошибка LAN", f"Не удалось открыть порт: {e}")
 
     def join_room(self):
-        global lan_sock, lan_mode, lan_peer, peer_announced
+        global lan_sock, lan_mode, lan_peer, peer_announced, playback_started
         ticket = self.entry_ticket.get().strip()
         if not ticket:
             messagebox.showwarning("Внимание", "Введите тикет для подключения.")
@@ -307,19 +357,18 @@ class VoiceChatGUI:
         self.btn_create.config(state='disabled')
         self.btn_create_lan.config(state='disabled')
         self.ui_unlocked = False
+        playback_started = False
 
         if ticket.startswith("LAN:"):
             try:
                 parts = ticket.split(":")
                 ip = parts[1]
                 port = int(parts[2])
-
                 lan_mode = True
-                peer_announced = True   # мы уже знаем адрес пира — событие не нужно
+                peer_announced = True
                 lan_peer = (ip, port)
                 lan_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 lan_sock.bind(('0.0.0.0', 0))
-
                 self.unlock_ui()
                 start_audio()
             except Exception as e:
@@ -357,18 +406,15 @@ class VoiceChatGUI:
             self.append_chat(msg, "Вы")
             self.entry_msg.delete(0, tk.END)
         except Exception:
-            self.append_chat("Не удалось отправить сообщение (нет соединения).", "Система")
+            self.append_chat("Не удалось отправить сообщение.", "Система")
 
     def update_gui(self):
-        # Сообщения от собеседника
         while True:
             try:
                 text = gui_incoming_text.get_nowait()
                 self.append_chat(text, "Собеседник")
             except queue.Empty:
                 break
-
-        # События от фоновых потоков (например, "пир найден")
         while True:
             try:
                 ev = gui_events.get_nowait()
@@ -376,7 +422,6 @@ class VoiceChatGUI:
                     self.unlock_ui()
             except queue.Empty:
                 break
-
         self.root.after(100, self.update_gui)
 
     def on_close(self):
