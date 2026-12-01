@@ -23,15 +23,18 @@ hiddenimports = [
 hiddenimports += collect_submodules("sounddevice")
 
 # ---------- Warpgate и его стек ----------
-# Warpgate подтягивает плагины/сигналинг динамически, поэтому собираем
-# все подмодули. Важно: у aionetiface есть файлы данных (servers.json
-# и другие), без которых импорт падает с FileNotFoundError, поэтому
-# для всех трёх пакетов собираем и данные.
+# 1) Модули подтягиваются динамически — собираем все подмодули.
+# 2) aionetiface читает при импорте файлы данных (servers.json и др.)
+#    — collect_data_files кладёт их в бандл.
+# 3) Warpgate сканирует папку warpgate/traversal/plugins как обычную
+#    директорию с файлами, поэтому ей нужны физические .py-файлы:
+#    include_py_files=True копирует их в бандл с сохранением путей.
 for pkg in ("warpgate", "aionetiface", "sidewire"):
     try:
         hiddenimports += collect_submodules(pkg)
         datas += copy_metadata(pkg)
         datas += collect_data_files(pkg)
+        datas += collect_data_files(pkg, include_py_files=True)
     except Exception as e:
         print(f"WARNING: пакет {pkg} не найден: {e}")
 
