@@ -31,6 +31,10 @@ OPUS_BITRATE = 24000
 TEXT_PREFIX = b"TEXT:"
 LAN_PORT = 55555
 
+# ---------- сервер имён Warpgate (для диагностики) ----------
+PUNCH_HOST = "ovh1.p2pd.net"
+PUNCH_PORT = 5300
+
 # ---------- настройки джиттер-буфера ----------
 JITTER_MAX = 8          # максимум пакетов в буфере (160 мс)
 PREBUFFER_PACKETS = 2   # минимум для старта проигрывания (40 мс)
@@ -55,6 +59,7 @@ async_loop = None
 gate = None
 link = None
 listen_task = None
+diag_gate = None  # отдельный шлюз для диагностики, чтобы не трогать рабочий
 
 # ---------- инициализация кодека ----------
 encoder = opuslib.Encoder(SAMPLE_RATE, CHANNELS, opuslib.APPLICATION_VOIP)
@@ -208,10 +213,8 @@ async def start_gate_listen(name):
     return gate
 
 async def connect_to_peer(my_name, peer_name):
-    """Подключается к собеседнику по имени (режим connect).
-    Шлюз создаётся, асинхронно инициализируется (как `async with`) и
-    только затем подключается — иначе внутри библиотеки nick_client
-    остаётся None."""
+    """Подключается к собеседнику: UDP (лучше для голоса), затем TCP
+    (вариант из официального примера). Какой транспорт пробился — в лог."""
     global gate, link
     wlog("connect: creating Gate for", my_name, "->", peer_name)
     gate = Gate(name=my_name)
@@ -221,20 +224,31 @@ async def connect_to_peer(my_name, peer_name):
     # peer.find лишь конструирует адресат по имени; настоящее разрешение
     # имени выполняет gate.connect() через nick_client.
 
-    wlog("connect: calling gate.connect ...")
-    link = await gate.connect(peer_obj, transport=TRANSPORT)
-    if link is None:
-        # Так Warpgate сообщает о неудачном пробое — это НЕ исключение
-        raise RuntimeError(
-            "Пробой не удался: ни один плагин не сработал "
-            "(проверьте брандмауэр и NAT обеих сторон)"
-        )
-    wlog("connect: OK via", link.winner_plugin)
-    gui_events.put(f"plugin:{link.winner_plugin}")
+    attempts = []
+    if UDP is not None:
+        attempts.append((UDP, "UDP"))
+    attempts.append((TCP, "TCP"))
 
-    # Читаем входящие сообщения из установленного соединения
-    asyncio.create_task(read_from_link(link))
-    return link
+    for transport, label in attempts:
+        wlog("connect: trying transport", label)
+        try:
+            link = await asyncio.wait_for(
+                gate.connect(peer_obj, transport=transport), 60.0
+            )
+        except asyncio.TimeoutError:
+            wlog("connect:", label, "timeout 60s")
+            gui_events.put(f"diag:{label}: таймаут 60 секунд")
+            link = None
+        if link is not None:
+            wlog("connect: OK via", label, link.winner_plugin)
+            gui_events.put(f"plugin:{link.winner_plugin} ({label})")
+            asyncio.create_task(read_from_link(link))
+            return link
+
+    raise RuntimeError(
+        "Пробой не удался ни через UDP, ни через TCP "
+        "(проверьте брандмауэр и NAT обеих сторон)"
+    )
 
 async def read_from_link(pipe):
     """Чтение данных из соединения (режим connect)."""
@@ -248,6 +262,107 @@ async def read_from_link(pipe):
             process_message(msg)
     except Exception as e:
         print("read_from_link error:", e, file=sys.stderr)
+
+# ---------- встроенная диагностика ----------
+async def diag_run(peer_name):
+    """Проверяет по шагам: доступность сервера имён, регистрацию имени,
+    пробой через TCP и UDP. Результаты — в окно чата."""
+    def rep(s):
+        gui_events.put("diag:" + s)
+        wlog("[diag]", s)
+
+    loop = asyncio.get_event_loop()
+    rep("=== Диагностика начата ===")
+
+    # 1) Сервер имён: TCP
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(PUNCH_HOST, PUNCH_PORT), 5.0
+        )
+        writer.close()
+        rep(f"1. Сервер имён {PUNCH_HOST}:5300 по TCP: ДОСТУПЕН")
+    except Exception as e:
+        rep(f"1. Сервер имён {PUNCH_HOST}:5300 по TCP: НЕДОСТУПЕН ({e!r})")
+        rep("   Это блокирует всё остальное: без сервера имён соединение невозможно.")
+
+    # 1б) Сервер имён: UDP (маршрут есть?)
+    transport = None
+    try:
+        transport, _ = await loop.create_datagram_endpoint(
+            asyncio.DatagramProtocol, remote_addr=(PUNCH_HOST, PUNCH_PORT)
+        )
+        rep(f"1б. Сервер имён {PUNCH_HOST}:5300 по UDP: маршрут ЕСТЬ")
+    except Exception as e:
+        rep(f"1б. Сервер имён {PUNCH_HOST}:5300 по UDP: НЕТ МАРШРУТА ({e!r})")
+    finally:
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception:
+                pass
+
+    if not peer_name:
+        rep("Имя собеседника не указано — шаги 2 и 3 пропущены.")
+        rep("=== Диагностика завершена (частично) ===")
+        return
+
+    # 2) Регистрация имени в реестре namebump
+    try:
+        import namebump
+        fn = None
+        for attr in ("get", "resolve", "lookup", "read"):
+            f = getattr(namebump, attr, None)
+            if callable(f):
+                fn = f
+                break
+        if fn is None:
+            rep("2. Проверка имени: у namebump не найден известный API — шаг пропущен.")
+        else:
+            val = await asyncio.wait_for(fn(peer_name), 10.0)
+            if val:
+                rep(f"2. Имя '{peer_name}': ЗАРЕГИСТРИРОВАНО в реестре")
+            else:
+                rep(f"2. Имя '{peer_name}': НЕ найдено. Убедитесь, что создатель "
+                    f"нажал «Создать (Интернет)» и имя введено точно.")
+    except asyncio.TimeoutError:
+        rep("2. Проверка имени: таймаут обращения к реестру (10 с)")
+    except Exception as e:
+        rep(f"2. Проверка имени: ошибка ({e!r})")
+
+    # 3) Пробой: TCP, затем UDP
+    global diag_gate
+    try:
+        my = "diag-" + uuid.uuid4().hex[:6]
+        diag_gate = Gate(name=my)
+        await enter_gate(diag_gate)
+        attempts = [(TCP, "TCP")]
+        if UDP is not None:
+            attempts.append((UDP, "UDP"))
+        for t, label in attempts:
+            rep(f"3. Пробой через {label} (до 60 с)...")
+            try:
+                lk = await asyncio.wait_for(
+                    diag_gate.connect(peer.find(peer_name), transport=t), 60.0
+                )
+            except asyncio.TimeoutError:
+                rep(f"   {label}: таймаут 60 секунд")
+                continue
+            except Exception as e:
+                rep(f"   {label}: ошибка ({e!r})")
+                continue
+            if lk is None:
+                rep(f"   {label}: пробой НЕ удался (link is None)")
+            else:
+                rep(f"   {label}: УСПЕХ, плагин {lk.winner_plugin}")
+                try:
+                    await lk.close()
+                except Exception:
+                    pass
+                break
+    except Exception as e:
+        rep(f"3. Пробой: ошибка инициализации шлюза ({e!r})")
+
+    rep("=== Диагностика завершена ===")
 
 def start_audio():
     global audio_started, in_stream, out_stream, playback_started
@@ -376,6 +491,9 @@ class VoiceChatGUI:
 
         self.btn_send = tk.Button(bottom_frame, text="Отправить", command=self.send_message, state='disabled')
         self.btn_send.pack(side=tk.RIGHT)
+
+        btn_diag = tk.Button(bottom_frame, text="Диагностика", command=self.run_diagnostics)
+        btn_diag.pack(side=tk.RIGHT, padx=(0, 5))
 
         self.status = tk.Label(root, text="Не подключено", fg="red", font=("Arial", 9, "bold"))
         self.status.pack(pady=(0, 10))
@@ -551,6 +669,15 @@ class VoiceChatGUI:
         self.btn_create_lan.config(state='normal')
         messagebox.showerror("Ошибка", f"Не удалось подключиться: {e}")
 
+    def run_diagnostics(self):
+        """Запускает встроенную диагностику. Если в поле «Имя собеседника»
+        что-то вписано — дополнительно проверит регистрацию имени и пробой."""
+        peer_name = self.entry_peer_name.get().strip()
+        self.append_chat("Запускаю диагностику, результаты появятся здесь...", "Диагностика")
+        future = run_async(diag_run(peer_name))
+        if future is None:
+            self.append_chat("Сетевой поток не запущен — перезапустите программу.", "Диагностика")
+
     def create_lan_room(self):
         global lan_sock, lan_mode, lan_peer, peer_announced, playback_started
         try:
@@ -605,6 +732,8 @@ class VoiceChatGUI:
                     self.append_chat(f"Соединение установлено через плагин: {ev.split(':', 1)[1]}", "Система")
                 elif ev.startswith("error:"):
                     self.append_chat(ev.split(':', 1)[1], "Система")
+                elif ev.startswith("diag:"):
+                    self.append_chat(ev.split(':', 1)[1], "Диагностика")
             except queue.Empty:
                 break
         self.root.after(100, self.update_gui)
