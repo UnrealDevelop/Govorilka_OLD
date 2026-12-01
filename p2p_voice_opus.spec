@@ -3,7 +3,7 @@ from PyInstaller.utils.hooks import (
     collect_dynamic_libs, collect_data_files, collect_submodules, copy_metadata,
 )
 
-# Явно собираем DLL PortAudio и метаданные sounddevice
+# ---------- DLL и данные sounddevice ----------
 binaries = collect_dynamic_libs("_sounddevice_data")
 binaries += collect_dynamic_libs("sounddevice")
 binaries += [("opus.dll", ".")]
@@ -11,6 +11,7 @@ binaries += [("opus.dll", ".")]
 datas = collect_data_files("_sounddevice_data")
 datas += copy_metadata("sounddevice")
 
+# ---------- скрытые импорты ----------
 hiddenimports = [
     "numpy",
     "sounddevice",
@@ -18,20 +19,23 @@ hiddenimports = [
     "_sounddevice_data",
     "opuslib",
     "tkinter",
-    # npien удалён — больше не используется
 ]
 hiddenimports += collect_submodules("sounddevice")
 
-# Warpgate и его стек подтягивают плагины/сигналинг динамически,
-# поэтому перечисляем их подсохранённые модули явно.
-# sidewire — сигналинг поверх MQTT; aionetiface — сетевое ядро.
+# ---------- Warpgate и его стек ----------
+# Warpgate подтягивает плагины/сигналинг динамически, поэтому собираем
+# все подмодули. Важно: у aionetiface есть файлы данных (servers.json
+# и другие), без которых импорт падает с FileNotFoundError, поэтому
+# для всех трёх пакетов собираем и данные.
 for pkg in ("warpgate", "aionetiface", "sidewire"):
     try:
         hiddenimports += collect_submodules(pkg)
         datas += copy_metadata(pkg)
+        datas += collect_data_files(pkg)
     except Exception as e:
         print(f"WARNING: пакет {pkg} не найден: {e}")
 
+# ---------- анализ и сборка ----------
 a = Analysis(
     ["p2p_voice_opus_gui.py"],
     binaries=binaries,
