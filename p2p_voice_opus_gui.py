@@ -213,10 +213,10 @@ class VoiceChatGUI:
             messagebox.showerror("Ошибка", f"Не удалось создать комнату: {e}")
 
     def join_room(self):
-        ticket = self.entry_ticket.get().strip()
-        if not ticket:
-            messagebox.showwarning("Внимание", "Введите тикет для подключения.")
-            return
+       # ticket = self.entry_ticket.get().strip()
+       # if not ticket:
+       #     messagebox.showwarning("Внимание", "Введите тикет для подключения.")
+       #     return
         
         self.status.config(text="Подключение...", fg="blue")
         self.btn_join.config(state='disabled')
