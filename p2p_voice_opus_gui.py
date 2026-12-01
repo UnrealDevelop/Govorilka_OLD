@@ -203,7 +203,9 @@ async def teardown_gate():
         listen_task.cancel()
         try:
             await listen_task
-        except (asyncio.CancelledError, Exception):
+        except asyncio.CancelledError:
+            pass
+        except Exception:
             pass
         listen_task = None
     if gate is not None:
@@ -224,24 +226,62 @@ async def teardown_gate():
     gate = None
 
 async def namebump_get(name):
-    """Читает имя из реестра namebump, перебирая известные пути к API.
-    Возвращает значение или None; при полном отсутствии API — 'NOAPI'."""
+    """Читает имя из реестра namebump. В 0.0.14+ API клиентский:
+    await namebump.Client(DEST, PK) + client.get(name) -> Packet.value
+    (None, если имени нет). В старых версиях были верхнеуровневые
+    namebump.get. Пробуем новый API, затем старый.
+    Возвращает: значение (str) | None (имени нет) |
+    'NOAPI' (API не найден) | 'NETERR: ...' (не удалось связаться с сервером)."""
     try:
         import namebump
-        wlog("namebump exports:", [a for a in dir(namebump) if not a.startswith("_")][:20])
-        fn = getattr(namebump, "get", None)
-        if fn is None:
-            client_mod = getattr(namebump, "client", None)
-            if client_mod is not None:
-                fn = getattr(client_mod, "get", None)
-        if fn is None:
-            return "NOAPI"
-        return await asyncio.wait_for(fn(name), 10.0)
-    except asyncio.TimeoutError:
-        return None
     except Exception as e:
-        wlog("namebump_get error:", repr(e))
-        return None
+        wlog("namebump import failed:", repr(e))
+        return "NETERR: namebump не импортируется"
+
+    wlog("namebump exports:", [a for a in dir(namebump) if not a.startswith("_")][:25])
+
+    # --- новый API (0.0.14+): класс Client с адресом и ключом сервера ---
+    DEST = None
+    PK = None
+    try:
+        from namebump.client import DEST, PK
+    except Exception as e:
+        wlog("namebump.client DEST/PK import failed:", repr(e))
+
+    if DEST is not None and PK is not None and hasattr(namebump, "Client"):
+        client = None
+        try:
+            client = await asyncio.wait_for(namebump.Client(DEST, PK), 15.0)
+            pkt = await asyncio.wait_for(client.get(name), 15.0)
+            val = getattr(pkt, "value", pkt) if pkt is not None else None
+            if isinstance(val, bytes):
+                val = val.decode("utf-8", errors="replace")
+            wlog("registry get:", name, "->", repr(val)[:80])
+            return val
+        except Exception as e:
+            wlog("namebump Client.get error:", repr(e))
+            return f"NETERR: {e!r}"
+        finally:
+            if client is not None:
+                for attr in ("close", "stop"):
+                    fn = getattr(client, attr, None)
+                    if callable(fn):
+                        try:
+                            r = fn()
+                            if asyncio.iscoroutine(r):
+                                await r
+                        except Exception:
+                            pass
+                        break
+
+    # --- старый API (верхнеуровневые функции) ---
+    fn = getattr(namebump, "get", None)
+    if callable(fn):
+        try:
+            return await asyncio.wait_for(fn(name), 15.0)
+        except Exception as e:
+            return f"NETERR: {e!r}"
+    return "NOAPI"
 
 async def verify_registration(name):
     """Через 5 секунд после старта слушателя проверяет, что имя реально
@@ -250,7 +290,9 @@ async def verify_registration(name):
         await asyncio.sleep(5.0)
         val = await namebump_get(name)
         if val == "NOAPI":
-            gui_events.put("diag:Не удалось проверить регистрацию (namebump неполный в сборке)")
+            gui_events.put("diag:Не удалось проверить регистрацию (namebump API не найден)")
+        elif isinstance(val, str) and val.startswith("NETERR:"):
+            gui_events.put("diag:Регистрация не проверена — реестр недоступен: " + val[7:])
         elif val:
             wlog("registration verified for", name)
             gui_events.put("diag:Имя зарегистрировано в реестре — можно подключаться")
@@ -270,6 +312,9 @@ async def start_gate_listen(name):
     await enter_gate(gate)
     listen_task = asyncio.create_task(gate.listen(handle_incoming))
     listen_task.add_done_callback(on_listen_task_done)
+    # Даём задаче сделать первый шаг: если инициализация упадёт
+    # (не хватает файлов в бандле, занят порт и т. п.), исключение
+    # дойдёт до on_gate_ready и будет показано в GUI.
     await asyncio.sleep(0.25)
     if listen_task.done():
         exc = listen_task.exception()
@@ -391,17 +436,19 @@ async def diag_run(peer_name):
         rep("=== Диагностика завершена (частично) ===")
         return
 
-    # 2) Регистрация имени в реестре namebump
+    # 2) Регистрация имени в реестре namebump (новый клиентский API)
     val = await namebump_get(peer_name)
     if val == "NOAPI":
-        rep("2. Проверка имени: у namebump не найден известный API — шаг пропущен.")
+        rep("2. Проверка имени: namebump API не найден — шаг пропущен.")
+    elif isinstance(val, str) and val.startswith("NETERR:"):
+        rep(f"2. Проверка имени: реестр недоступен — {val[7:]}")
     elif val:
-        rep(f"2. Имя '{peer_name}': ЗАРЕГИСТРИРОВАНО в реестре")
+        rep(f"2. Имя '{peer_name}': ЗАРЕГИСТРИРОВАНО в реестре (значение: {str(val)[:50]})")
     else:
         rep(f"2. Имя '{peer_name}': НЕ найдено. Убедитесь, что создатель "
             f"нажал «Создать (Интернет)» и имя введено точно.")
 
-    # 3) Пробой: TCP, затем UDP
+    # 3) Пробой: TCP, затем UDP. peer.find разрешает имя — логируем результат.
     global diag_gate
     try:
         my = "diag-" + uuid.uuid4().hex[:6]
@@ -411,11 +458,17 @@ async def diag_run(peer_name):
         if UDP is not None:
             attempts.append((UDP, "UDP"))
         for t, label in attempts:
+            try:
+                peer_obj = peer.find(peer_name)
+            except Exception as e:
+                rep(f"3. {label}: peer.find упал ({e!r}) — пропускаю попытку")
+                continue
+            rep(f"3. {label}: peer.find -> {repr(peer_obj)[:100]}")
             rep(f"3. Пробой через {label} (до 60 с)...")
             lk = None
             try:
                 lk = await asyncio.wait_for(
-                    diag_gate.connect(peer.find(peer_name), transport=t), 60.0
+                    diag_gate.connect(peer_obj, transport=t), 60.0
                 )
             except asyncio.TimeoutError:
                 rep(f"   {label}: таймаут 60 секунд")
@@ -625,7 +678,7 @@ class VoiceChatGUI:
 
     # ---------- Интернет-режим (Warpgate) ----------
     def create_room(self):
-        global lan_mode, peer_announced, playback_started, gate, link, listen_task
+        global lan_mode, peer_announced, playback_started
         my_name = self.entry_my_name.get().strip()
         if not my_name:
             messagebox.showwarning("Внимание", "Введите ваше имя.")
@@ -634,8 +687,6 @@ class VoiceChatGUI:
         lan_mode = False
         peer_announced = False
         playback_started = False
-        link = None
-        listen_task = None
         self.ui_unlocked = False
         self.status.config(text="Создание комнаты...", fg="blue")
         self.root.update()
@@ -664,7 +715,7 @@ class VoiceChatGUI:
             messagebox.showerror("Ошибка", f"Не удалось создать комнату: {e}")
 
     def join_room(self):
-        global lan_mode, lan_peer, lan_sock, peer_announced, playback_started, link, listen_task
+        global lan_mode, lan_peer, lan_sock, peer_announced, playback_started
         my_name = self.entry_my_name.get().strip()
         peer_name = self.entry_peer_name.get().strip()
         ticket = self.entry_ticket.get().strip()
@@ -699,8 +750,6 @@ class VoiceChatGUI:
             playback_started = False
             lan_mode = False
             peer_announced = False
-            link = None
-            listen_task = None
 
             future = run_async(connect_to_peer(my_name, peer_name))
             if future:
