@@ -7,6 +7,7 @@ import numpy as np
 import sounddevice as sd
 import opuslib
 import sys
+import os
 import socket
 import asyncio
 import uuid
@@ -53,6 +54,7 @@ lan_mode = False
 async_loop = None
 gate = None
 link = None
+listen_task = None
 
 # ---------- инициализация кодека ----------
 encoder = opuslib.Encoder(SAMPLE_RATE, CHANNELS, opuslib.APPLICATION_VOIP)
@@ -134,6 +136,132 @@ def process_message(data):
     else:
         feed_jitter(data)
 
+# ---------- асинхронные обработчики Warpgate ----------
+async def handle_incoming(pipe, msg):
+    """Обработчик listen-режима. Warpgate сам читает сообщения и передаёт
+    их сюда по одному — итерировать pipe здесь НЕ нужно."""
+    global link, peer_announced
+    link = pipe  # запоминаем канал для net_send()
+
+    if not peer_announced:
+        peer_announced = True
+        gui_events.put("peer_connected")
+
+    process_message(msg)
+
+def on_listen_task_done(task):
+    """Диагностика: если фоновый слушатель умер — пишем причину."""
+    try:
+        exc = task.exception()
+    except Exception:
+        return
+    if exc is not None:
+        print("listen died:", exc, file=sys.stderr)
+        gui_events.put("error:Слушатель остановился: " + str(exc))
+
+async def start_gate_listen(name):
+    """Создаёт шлюз и запускает приём входящих соединений.
+    gate.listen() — долгоживущая корутина: она НЕ завершается, пока шлюз
+    принимает соединения, поэтому ждать её завершения нельзя. Запускаем
+    как фоновую задачу и возвращаем управление сразу."""
+    global gate, listen_task
+    gate = Gate(name=name)
+    listen_task = asyncio.create_task(gate.listen(handle_incoming))
+    listen_task.add_done_callback(on_listen_task_done)
+    # Даём задаче сделать первый шаг: если инициализация упадёт
+    # (не хватает файлов в бандле, занят порт и т. п.), исключение
+    # дойдёт до on_gate_ready и будет показано в GUI.
+    await asyncio.sleep(0.25)
+    if listen_task.done():
+        exc = listen_task.exception()
+        if exc:
+            raise exc
+    return gate
+
+async def connect_to_peer(my_name, peer_name):
+    """Подключается к собеседнику по имени (режим connect).
+    Шлюз создаётся здесь же и всегда до попытки подключения."""
+    global gate, link
+    gate = Gate(name=my_name)
+    # Даём шлюзу время зарегистрировать имя и завершить внутреннюю
+    # инициализацию — без этого попытка resolve падает внутри библиотеки.
+    await asyncio.sleep(1.0)
+
+    # Ждём, пока имя собеседника появится в реестре (он мог только что
+    # создать комнату). peer.find может вернуть None или бросить —
+    # обрабатываем оба варианта.
+    peer_obj = None
+    last_exc = None
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + 60.0
+    while loop.time() < deadline:
+        try:
+            peer_obj = peer.find(peer_name)
+        except Exception as e:
+            last_exc = e
+            peer_obj = None
+        if peer_obj is not None:
+            break
+        await asyncio.sleep(2.0)
+
+    if peer_obj is None:
+        msg = (
+            f"Имя '{peer_name}' не найдено в реестре за 60 секунд.\n"
+            f"Проверьте: 1) собеседник нажал «Создать (Интернет)»;\n"
+            f"2) имя введено точно, символ в символ;\n"
+            f"3) есть доступ в интернет."
+        )
+        if last_exc is not None:
+            msg += f"\nПоследняя ошибка: {last_exc}"
+        raise RuntimeError(msg)
+
+    link = await gate.connect(peer_obj, transport=TRANSPORT)
+    if link is None:
+        # Так Warpgate сообщает о неудачном пробое — это НЕ исключение
+        raise RuntimeError(
+            "Пробой не удался: ни один плагин не сработал "
+            "(проверьте брандмауэр и NAT обеих сторон)"
+        )
+    print("Соединение установлено через плагин:", link.winner_plugin)
+    gui_events.put(f"plugin:{link.winner_plugin}")
+
+    # Читаем входящие сообщения из установленного соединения
+    asyncio.create_task(read_from_link(link))
+    return link
+
+async def read_from_link(pipe):
+    """Чтение данных из соединения (режим connect)."""
+    global peer_announced
+    if not peer_announced:
+        peer_announced = True
+        gui_events.put("peer_connected")
+
+    try:
+        async for msg in pipe:
+            process_message(msg)
+    except Exception as e:
+        print("read_from_link error:", e, file=sys.stderr)
+
+def start_audio():
+    global audio_started, in_stream, out_stream, playback_started
+    if audio_started:
+        return
+    audio_started = True
+    playback_started = False
+
+    in_stream = sd.InputStream(
+        samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE,
+        blocksize=BLOCK_SAMPLES, latency='low',
+        callback=audio_send_callback,
+    )
+    out_stream = sd.OutputStream(
+        samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE,
+        blocksize=BLOCK_SAMPLES, latency='low',
+        callback=audio_play_callback,
+    )
+    in_stream.start()
+    out_stream.start()
+
 # ---------- аудио-колбэки ----------
 def audio_send_callback(indata, frames, time_info, status):
     if status:
@@ -187,92 +315,6 @@ def audio_play_callback(outdata, frames, time_info, status):
 
     outdata[:] = out.reshape(-1, CHANNELS)
 
-# ---------- асинхронные обработчики Warpgate ----------
-async def handle_incoming(pipe, msg):
-    """Обработчик listen-режима. Warpgate сам читает сообщения и передаёт
-    их сюда по одному — итерировать pipe здесь НЕ нужно."""
-    global link, peer_announced
-    link = pipe  # запоминаем канал для net_send()
-
-    if not peer_announced:
-        peer_announced = True
-        gui_events.put("peer_connected")
-
-    process_message(msg)
-
-async def start_gate_listen(name):
-    """Создаёт шлюз и запускает приём входящих соединений.
-    gate.listen() — долгоживущая корутина: она НЕ завершается, пока шлюз
-    принимает соединения, поэтому ждать её нельзя. Запускаем как фоновую
-    задачу и возвращаем управление сразу."""
-    global gate
-    gate = Gate(name=name)
-    task = asyncio.create_task(gate.listen(handle_incoming))
-    # Даём задаче сделать первый шаг: если инициализация упадёт
-    # (например, снова не хватает файлов в бандле), исключение
-    # дойдёт до on_gate_ready и будет показано в GUI.
-    await asyncio.sleep(0.25)
-    if task.done():
-        exc = task.exception()
-        if exc:
-            raise exc
-    return task
-
-
-async def connect_to_peer(my_name, peer_name):
-    """Подключается к собеседнику по имени (режим connect)."""
-    global gate, link
-    gate = Gate(name=my_name)
-    link = await gate.connect(
-        peer.find(peer_name),
-        transport=TRANSPORT,
-    )
-    if link is None:
-        # Так Warpgate сообщает о неудачном пробое — это НЕ исключение
-        raise RuntimeError(
-            "Пробой не удался: ни один плагин не сработал "
-            "(проверьте брандмауэр и NAT обеих сторон)"
-        )
-    print("Соединение установлено через плагин:", link.winner_plugin)
-    gui_events.put(f"plugin:{link.winner_plugin}")
-
-    # Читаем входящие сообщения из установленного соединения
-    asyncio.create_task(read_from_link(link))
-    return link
-
-async def read_from_link(pipe):
-    """Чтение данных из соединения (режим connect)."""
-    global peer_announced
-    if not peer_announced:
-        peer_announced = True
-        gui_events.put("peer_connected")
-
-    try:
-        async for msg in pipe:
-            process_message(msg)
-    except Exception as e:
-        print("read_from_link error:", e, file=sys.stderr)
-
-def start_audio():
-    global audio_started, in_stream, out_stream, playback_started
-    if audio_started:
-        return
-    audio_started = True
-    playback_started = False
-
-    in_stream = sd.InputStream(
-        samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE,
-        blocksize=BLOCK_SAMPLES, latency='low',
-        callback=audio_send_callback,
-    )
-    out_stream = sd.OutputStream(
-        samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE,
-        blocksize=BLOCK_SAMPLES, latency='low',
-        callback=audio_play_callback,
-    )
-    in_stream.start()
-    out_stream.start()
-
 # ---------- GUI ----------
 class VoiceChatGUI:
     def __init__(self, root):
@@ -285,7 +327,7 @@ class VoiceChatGUI:
         top_frame = tk.Frame(root, pady=10)
         top_frame.pack(fill=tk.X, padx=10)
 
-        # Случайное имя вместо зашитого user_a: имена глобальные (namebump)
+        # Случайное имя вместо зашитого: имена глобальные (namebump)
         tk.Label(top_frame, text="Ваше имя:").pack(side=tk.LEFT)
         self.entry_my_name = tk.Entry(top_frame, width=15)
         self.entry_my_name.pack(side=tk.LEFT, padx=(0, 10))
@@ -387,7 +429,7 @@ class VoiceChatGUI:
 
     # ---------- Интернет-режим (Warpgate) ----------
     def create_room(self):
-        global lan_mode, peer_announced, playback_started, gate, link
+        global lan_mode, peer_announced, playback_started, gate, link, listen_task
         my_name = self.entry_my_name.get().strip()
         if not my_name:
             messagebox.showwarning("Внимание", "Введите ваше имя.")
@@ -397,6 +439,7 @@ class VoiceChatGUI:
         peer_announced = False
         playback_started = False
         link = None
+        listen_task = None
         self.ui_unlocked = False
         self.status.config(text="Создание комнаты...", fg="blue")
         self.root.update()
@@ -415,23 +458,23 @@ class VoiceChatGUI:
             start_audio()
             self.append_chat(
                 f"Комната создана. Сообщите собеседнику ваше имя: {my_name}. "
-                f"Первое сообщение он пришлёт вам — после этого канал откроется.",
+                f"Первое сообщение/звук придёт от него — после этого канал откроется.",
                 "Система"
             )
         except Exception as e:
             self.status.config(text="Ошибка", fg="red")
+            self.btn_create.config(state='normal')
+            self.btn_create_lan.config(state='normal')
             messagebox.showerror("Ошибка", f"Не удалось создать комнату: {e}")
 
     def join_room(self):
-        global lan_mode, lan_peer, lan_sock, peer_announced, playback_started, link
+        global lan_mode, lan_peer, lan_sock, peer_announced, playback_started, link, listen_task
         my_name = self.entry_my_name.get().strip()
         peer_name = self.entry_peer_name.get().strip()
         ticket = self.entry_ticket.get().strip()
 
         if ticket.startswith("LAN:"):
             # --- LAN-режим ---
-            if not ticket:
-                pass
             try:
                 parts = ticket.split(":")
                 ip = parts[1]
@@ -461,6 +504,7 @@ class VoiceChatGUI:
             lan_mode = False
             peer_announced = False
             link = None
+            listen_task = None
 
             future = run_async(connect_to_peer(my_name, peer_name))
             if future:
@@ -551,6 +595,8 @@ class VoiceChatGUI:
                     self.unlock_ui()
                 elif ev.startswith("plugin:"):
                     self.append_chat(f"Соединение установлено через плагин: {ev.split(':', 1)[1]}", "Система")
+                elif ev.startswith("error:"):
+                    self.append_chat(ev.split(':', 1)[1], "Система")
             except queue.Empty:
                 break
         self.root.after(100, self.update_gui)
@@ -562,6 +608,20 @@ class VoiceChatGUI:
         self.root.destroy()
 
 if __name__ == "__main__":
+    # Лог в файл рядом с программой: у exe нет консоли, и без этого
+    # все diagностические print пропадали бы впустую.
+    try:
+        if getattr(sys, "frozen", False):
+            log_dir = os.path.dirname(sys.executable)
+        else:
+            log_dir = os.path.dirname(os.path.abspath(__file__))
+        log_file = open(os.path.join(log_dir, "govorilka.log"), "a",
+                        buffering=1, encoding="utf-8")
+        sys.stderr = log_file
+        sys.stdout = log_file
+    except Exception:
+        pass
+
     # Запускаем asyncio в фоне ДО создания GUI
     threading.Thread(target=start_asyncio_loop, daemon=True).start()
     root = tk.Tk()
