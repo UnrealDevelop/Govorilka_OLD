@@ -114,6 +114,7 @@ class VoiceChatGUI:
         
         # АВТОВЫДЕЛЕНИЕ: как только вы кликните по полю, весь текст выделится (удобно для Ctrl+C)
         self.entry_ticket.bind("<FocusIn>", lambda e: self.entry_ticket.select_range(0, tk.END))
+        self.setup_clipboard_bindings(self.entry_ticket)  # <-- ДОБАВИТЬ
         
         # НОВАЯ КНОПКА для надежного копирования
         self.btn_copy = tk.Button(top_frame, text="Копировать", command=self.copy_ticket)
@@ -133,6 +134,7 @@ class VoiceChatGUI:
         self.entry_msg = tk.Entry(bottom_frame, font=("Arial", 10))
         self.entry_msg.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
         self.entry_msg.bind("<Return>", lambda e: self.send_message())
+        self.setup_clipboard_bindings(self.entry_msg)     # <-- ДОБАВИТЬ
         
         self.btn_send = tk.Button(bottom_frame, text="Отправить", command=self.send_message)
         self.btn_send.pack(side=tk.RIGHT)
@@ -158,6 +160,41 @@ class VoiceChatGUI:
             # Обновляем интерфейс, чтобы Windows точно "схватила" текст
             self.root.update() 
             self.append_chat("Тикет скопирован в буфер обмена. Можно вставлять!", "Система")
+
+    def setup_clipboard_bindings(self, widget):
+        # Привязываем обработчик ко всем нажатиям Ctrl+...
+        widget.bind("<Control-KeyPress>", self.handle_clipboard_shortcuts)
+
+    def handle_clipboard_shortcuts(self, event):
+        # На Windows коды клавиш (keycode) не зависят от раскладки
+        # 86 = V, 67 = C, 88 = X, 65 = A
+        if event.keycode == 86:  # Ctrl + V (Вставка)
+            try:
+                text = self.root.clipboard_get()
+                if event.widget.selection_present():
+                    event.widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
+                event.widget.insert(tk.INSERT, text)
+            except tk.TclError:
+                pass # Буфер обмена пуст
+            return "break" # Блокируем стандартное поведение (чтобы не дублировалось)
+            
+        elif event.keycode == 67:  # Ctrl + C (Копирование)
+            if event.widget.selection_present():
+                self.root.clipboard_clear()
+                self.root.clipboard_append(event.widget.selection_get())
+            return "break"
+            
+        elif event.keycode == 88:  # Ctrl + X (Вырезать)
+            if event.widget.selection_present():
+                self.root.clipboard_clear()
+                self.root.clipboard_append(event.widget.selection_get())
+                event.widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
+            return "break"
+            
+        elif event.keycode == 65:  # Ctrl + A (Выделить всё)
+            event.widget.select_range(0, tk.END)
+            event.widget.icursor(tk.END)
+            return "break"
     
     def create_room(self):
         self.status.config(text="Создание комнаты...", fg="blue")
