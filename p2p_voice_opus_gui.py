@@ -65,6 +65,10 @@ except Exception:
     pass
 decoder = opuslib.Decoder(SAMPLE_RATE, CHANNELS)
 
+def wlog(*args):
+    """Диагностика в лог (stderr уже перенаправлен в govorilka.log)."""
+    print("[warpgate]", *args, file=sys.stderr, flush=True)
+
 # ---------- асинхронный раннер ----------
 def start_asyncio_loop():
     """Запускает цикл asyncio в отдельном потоке."""
@@ -156,16 +160,40 @@ def on_listen_task_done(task):
     except Exception:
         return
     if exc is not None:
-        print("listen died:", exc, file=sys.stderr)
+        wlog("listen died:", exc)
         gui_events.put("error:Слушатель остановился: " + str(exc))
 
+async def enter_gate(g):
+    """Выполняет асинхронную инициализацию шлюза (аналог `async with Gate(...)`).
+
+    В официальных примерах connect-сторона обязательно входит в контекст:
+        async with Gate("peer.alpha") as gate: ...
+    Именно во входе в контекст создаются ключи, регистрируется имя и
+    поднимается nick_client. Без этого gate.connect() падает с
+    AttributeError: 'NoneType' object has no attribute 'nick_client'.
+    Флаг-защита не даёт инициализировать дважды, если listen() делает
+    это внутри себя сам."""
+    if getattr(g, "_govorilka_entered", False):
+        return
+    aenter = getattr(g, "__aenter__", None)
+    if aenter is not None:
+        wlog("entering gate context (async init: keys, name, nick_client)...")
+        await aenter()
+        wlog("gate context entered OK")
+    try:
+        g._govorilka_entered = True
+    except Exception:
+        pass
+
 async def start_gate_listen(name):
-    """Создаёт шлюз и запускает приём входящих соединений.
+    """Создаёт шлюз, инициализирует его и запускает приём входящих соединений.
     gate.listen() — долгоживущая корутина: она НЕ завершается, пока шлюз
     принимает соединения, поэтому ждать её завершения нельзя. Запускаем
     как фоновую задачу и возвращаем управление сразу."""
     global gate, listen_task
+    wlog("listen: creating Gate for", name)
     gate = Gate(name=name)
+    await enter_gate(gate)
     listen_task = asyncio.create_task(gate.listen(handle_incoming))
     listen_task.add_done_callback(on_listen_task_done)
     # Даём задаче сделать первый шаг: если инициализация упадёт
@@ -176,45 +204,24 @@ async def start_gate_listen(name):
         exc = listen_task.exception()
         if exc:
             raise exc
+    wlog("listen: started, waiting for peers")
     return gate
 
 async def connect_to_peer(my_name, peer_name):
     """Подключается к собеседнику по имени (режим connect).
-    Шлюз создаётся здесь же и всегда до попытки подключения."""
+    Шлюз создаётся, асинхронно инициализируется (как `async with`) и
+    только затем подключается — иначе внутри библиотеки nick_client
+    остаётся None."""
     global gate, link
+    wlog("connect: creating Gate for", my_name, "->", peer_name)
     gate = Gate(name=my_name)
-    # Даём шлюзу время зарегистрировать имя и завершить внутреннюю
-    # инициализацию — без этого попытка resolve падает внутри библиотеки.
-    await asyncio.sleep(1.0)
+    await enter_gate(gate)
 
-    # Ждём, пока имя собеседника появится в реестре (он мог только что
-    # создать комнату). peer.find может вернуть None или бросить —
-    # обрабатываем оба варианта.
-    peer_obj = None
-    last_exc = None
-    loop = asyncio.get_event_loop()
-    deadline = loop.time() + 60.0
-    while loop.time() < deadline:
-        try:
-            peer_obj = peer.find(peer_name)
-        except Exception as e:
-            last_exc = e
-            peer_obj = None
-        if peer_obj is not None:
-            break
-        await asyncio.sleep(2.0)
+    peer_obj = peer.find(peer_name)
+    # peer.find лишь конструирует адресат по имени; настоящее разрешение
+    # имени выполняет gate.connect() через nick_client.
 
-    if peer_obj is None:
-        msg = (
-            f"Имя '{peer_name}' не найдено в реестре за 60 секунд.\n"
-            f"Проверьте: 1) собеседник нажал «Создать (Интернет)»;\n"
-            f"2) имя введено точно, символ в символ;\n"
-            f"3) есть доступ в интернет."
-        )
-        if last_exc is not None:
-            msg += f"\nПоследняя ошибка: {last_exc}"
-        raise RuntimeError(msg)
-
+    wlog("connect: calling gate.connect ...")
     link = await gate.connect(peer_obj, transport=TRANSPORT)
     if link is None:
         # Так Warpgate сообщает о неудачном пробое — это НЕ исключение
@@ -222,7 +229,7 @@ async def connect_to_peer(my_name, peer_name):
             "Пробой не удался: ни один плагин не сработал "
             "(проверьте брандмауэр и NAT обеих сторон)"
         )
-    print("Соединение установлено через плагин:", link.winner_plugin)
+    wlog("connect: OK via", link.winner_plugin)
     gui_events.put(f"plugin:{link.winner_plugin}")
 
     # Читаем входящие сообщения из установленного соединения
@@ -537,6 +544,7 @@ class VoiceChatGUI:
             self.on_connect_error(e)
 
     def on_connect_error(self, e):
+        print("connect error:", repr(e), file=sys.stderr)
         self.status.config(text="Ошибка подключения", fg="red")
         self.btn_join.config(state='normal')
         self.btn_create.config(state='normal')
@@ -609,7 +617,7 @@ class VoiceChatGUI:
 
 if __name__ == "__main__":
     # Лог в файл рядом с программой: у exe нет консоли, и без этого
-    # все diagностические print пропадали бы впустую.
+    # все диагностические print пропадали бы впустую.
     try:
         if getattr(sys, "frozen", False):
             log_dir = os.path.dirname(sys.executable)
