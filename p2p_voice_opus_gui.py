@@ -9,6 +9,7 @@ import opuslib
 import sys
 import os
 import socket
+import struct
 import asyncio
 import uuid
 import time
@@ -30,18 +31,20 @@ BLOCK_SAMPLES = SAMPLE_RATE * BLOCK_MS // 1000
 DTYPE = 'int16'
 OPUS_BITRATE = 24000
 TEXT_PREFIX = b"TEXT:"
+AUDIO_PREFIX = b"AUD:"   # обёртка аудио: AUD: + seq (2 байта) + opus
 LAN_PORT = 55555
 
 # ---------- сервер имён Warpgate (для диагностики) ----------
 PUNCH_HOST = "ovh1.p2pd.net"
 PUNCH_PORT = 5300
 
-# ---------- настройки джиттер-буфера ----------
-JITTER_MAX = 8          # максимум пакетов в буфере (160 мс)
-PREBUFFER_PACKETS = 2   # минимум для старта проигрывания (40 мс)
+# ---------- джиттер и защита от эха ----------
+MAX_PENDING = 24         # глубина буфера переупорядочивания (480 мс)
+PREBUFFER_PACKETS = 2    # сколько пакетов накопить до старта проигрывания
+MIC_GATE_THRESHOLD = 250 # начальный порог тишины (меняется ползунком 0..800)
+ECHO_GUARD = False       # True = полу-дуплекс: не говорить поверх звучащего собеседника
 
 # ---------- глобальное состояние ----------
-jitter_buffer = queue.Queue(maxsize=JITTER_MAX)
 gui_incoming_text = queue.Queue()
 gui_events = queue.Queue()
 running = True
@@ -61,6 +64,14 @@ gate = None
 link = None
 listen_task = None
 diag_gate = None  # отдельный шлюз для диагностики, чтобы не трогать рабочий
+
+# ---------- состояние аудио ----------
+pending = {}            # seq -> opus payload (буфер переупорядочивания)
+expected_seq = None     # seq следующего проигрываемого пакета
+send_seq = 0            # счётчик исходящих пакетов
+last_play_time = 0.0    # когда динамик звучал в последний раз (для ECHO_GUARD)
+mic_enabled = True
+mic_threshold = MIC_GATE_THRESHOLD  # текущий порог, управляется ползунком
 
 # ---------- инициализация кодека ----------
 encoder = opuslib.Encoder(SAMPLE_RATE, CHANNELS, opuslib.APPLICATION_VOIP)
@@ -125,27 +136,67 @@ def net_send(data):
         # link ещё None: в listen-режиме канал появляется после первого
         # входящего пакета собеседника — до этого отправить некуда.
 
-def feed_jitter(data):
-    """Кладёт пакет в джиттер-буфер с вытеснением старейшего при переполнении."""
+def reset_audio_state():
+    """Сбрасывает состояние звука при новом подключении:
+    счётчики пакетов, буфер переупорядочивания, пре-буфер."""
+    global send_seq, expected_seq, playback_started
+    pending.clear()
+    send_seq = 0
+    expected_seq = None
+    playback_started = False
+
+def feed_audio(seq, payload):
+    """Кладёт аудиопакет в буфер переупорядочивания.
+    Отбрасывает дубликаты и сильно отставшие пакеты, при рассинхроне
+    больше 2 секунд прыгает вперёд, при переполнении выкидывает старейшие."""
+    global expected_seq
+    if expected_seq is None:
+        expected_seq = seq
+    diff = (seq - expected_seq) & 0xFFFF
+    if diff > 30000:
+        return  # дубликат или пакет из прошлого — выбрасываем
+    if diff > 100:
+        pending.clear()          # рассинхрон: жёсткая синхронизация
+        expected_seq = seq
+    while len(pending) >= MAX_PENDING:
+        del pending[min(pending)]
+    pending[seq] = payload
+
+def decode_packet(payload, outdata):
+    """Декодирует один opus-пакет в буфер вывода. payload=None — попытка
+    маскирования потери (PLC). Возвращает True, если выводили не тишину."""
+    frames = BLOCK_SAMPLES
     try:
-        jitter_buffer.put_nowait(data)
-    except queue.Full:
-        try:
-            jitter_buffer.get_nowait()
-        except queue.Empty:
-            pass
-        try:
-            jitter_buffer.put_nowait(data)
-        except queue.Full:
-            pass
+        pcm_bytes = decoder.decode(payload, frames)
+        samples = np.frombuffer(pcm_bytes, dtype=np.int16)
+    except Exception:
+        outdata.fill(0)
+        return False
+    if samples.size == 0:
+        outdata.fill(0)
+        return False
+    if samples.size == frames:
+        out = samples
+    elif samples.size < frames:
+        out = np.zeros(frames, dtype=np.int16)
+        out[:samples.size] = samples
+    else:
+        out = samples[:frames]
+    outdata[:] = out.reshape(-1, CHANNELS)
+    return bool(np.any(out))
 
 def process_message(data):
-    """Разбирает входящее сообщение: текст — в GUI, аудио — в джиттер-буфер."""
+    """Разбирает входящее сообщение: текст — в GUI, аудио — в буфер порядка."""
     if data.startswith(TEXT_PREFIX):
         text = data[len(TEXT_PREFIX):].decode('utf-8', errors='replace')
         gui_incoming_text.put(text)
-    else:
-        feed_jitter(data)
+    elif data.startswith(AUDIO_PREFIX):
+        try:
+            seq = struct.unpack(">H", data[4:6])[0]
+        except Exception:
+            return
+        feed_audio(seq, data[6:])
+    # прочие данные (например, от старой версии без обёртки) молча игнорируем
 
 # ---------- асинхронные обработчики Warpgate ----------
 async def handle_incoming(pipe, msg):
@@ -510,63 +561,60 @@ def start_audio():
 
 # ---------- аудио-колбэки ----------
 def audio_send_callback(indata, frames, time_info, status):
+    global send_seq
     if status:
         print(f"Mic: {status}", file=sys.stderr)
+    if not mic_enabled:
+        return
+    if ECHO_GUARD and (time.monotonic() - last_play_time) < 0.15:
+        return  # полу-дуплекс: не передаём, пока звучит собеседник
     try:
+        rms = float(np.sqrt(np.mean(np.square(indata.astype(np.float32)))))
+        if rms < mic_threshold:
+            return  # тишину не отправляем: меньше трафика и меньше эха
         packet = encoder.encode(indata.tobytes(), frames)
-        net_send(packet)
+        wire = AUDIO_PREFIX + struct.pack(">H", send_seq) + packet
+        send_seq = (send_seq + 1) & 0xFFFF
+        net_send(wire)
     except Exception as e:
         print("Encoder error:", e, file=sys.stderr)
 
 def audio_play_callback(outdata, frames, time_info, status):
-    global playback_started
+    global playback_started, expected_seq, last_play_time
     if status:
         print(f"Speaker: {status}", file=sys.stderr)
 
-    # Пре-буферизация: ждём, пока не накопится минимум
     if not playback_started:
-        if jitter_buffer.qsize() >= PREBUFFER_PACKETS:
+        if len(pending) >= PREBUFFER_PACKETS:
             playback_started = True
         else:
             outdata.fill(0)
             return
 
-    # Overrun: выбрасываем старейшие, чтобы не копить задержку
-    while jitter_buffer.qsize() > JITTER_MAX - 1:
-        try:
-            jitter_buffer.get_nowait()
-        except queue.Empty:
-            break
+    payload = pending.get(expected_seq) if expected_seq is not None else None
 
-    try:
-        packet = jitter_buffer.get_nowait()
-    except queue.Empty:
-        outdata.fill(0)
-        return
-
-    try:
-        pcm_bytes = decoder.decode(packet, 5760)
-        samples = np.frombuffer(pcm_bytes, dtype=np.int16)
-    except Exception:
-        outdata.fill(0)
-        return
-
-    if samples.size == frames:
-        out = samples
-    elif samples.size < frames:
-        out = np.zeros(frames, dtype=np.int16)
-        out[:samples.size] = samples
+    if payload is not None:
+        del pending[expected_seq]
+        expected_seq = (expected_seq + 1) & 0xFFFF
+        played = decode_packet(payload, outdata)
+    elif len(pending) > 0:
+        # ожидаемый пакет потерян, но есть более новые: маскируем пропуск
+        played = decode_packet(None, outdata)
+        expected_seq = (expected_seq + 1) & 0xFFFF
     else:
-        out = samples[:frames]
+        # полная тишина в канале: не продвигаем счётчик, ждём
+        played = False
+        outdata.fill(0)
 
-    outdata[:] = out.reshape(-1, CHANNELS)
+    if played:
+        last_play_time = time.monotonic()
 
 # ---------- GUI ----------
 class VoiceChatGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("Govorilka (Warpgate)")
-        self.root.geometry("650x650")
+        self.root.geometry("650x700")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.ui_unlocked = False
 
@@ -616,13 +664,45 @@ class VoiceChatGUI:
         self.btn_send = tk.Button(bottom_frame, text="Отправить", command=self.send_message, state='disabled')
         self.btn_send.pack(side=tk.RIGHT)
 
+        self.btn_mic = tk.Button(bottom_frame, text="Микрофон: вкл", command=self.toggle_mic)
+        self.btn_mic.pack(side=tk.RIGHT, padx=(0, 5))
+
         btn_diag = tk.Button(bottom_frame, text="Диагностика", command=self.run_diagnostics)
         btn_diag.pack(side=tk.RIGHT, padx=(0, 5))
+
+        # Ползунок порога тишины микрофона: слева ~0 (передавать всё,
+        # включая фон), справа 800 (передавать только громкую речь).
+        mic_frame = tk.Frame(root, pady=5)
+        mic_frame.pack(fill=tk.X, padx=10)
+        tk.Label(mic_frame, text="Порог тишины микрофона:").pack(side=tk.LEFT)
+        self.scale_threshold = tk.Scale(
+            mic_frame, from_=0, to=800, orient=tk.HORIZONTAL,
+            length=250, showvalue=True, resolution=1,
+            command=self.set_mic_threshold,
+        )
+        self.scale_threshold.set(mic_threshold)
+        self.scale_threshold.pack(side=tk.LEFT, padx=(5, 10))
+        tk.Label(mic_frame, text="(тише — пропускайте шум; громче — говорите в микрофон чётче)",
+                 fg="gray").pack(side=tk.LEFT)
 
         self.status = tk.Label(root, text="Не подключено", fg="red", font=("Arial", 9, "bold"))
         self.status.pack(pady=(0, 10))
 
         self.root.after(100, self.update_gui)
+
+    def set_mic_threshold(self, value):
+        """Ползунок плавно меняет порог тишины: применяется к следующему
+        же аудио-блоку, без пересборки и перезапуска."""
+        global mic_threshold
+        try:
+            mic_threshold = int(float(value))
+        except (ValueError, TypeError):
+            pass
+
+    def toggle_mic(self):
+        global mic_enabled
+        mic_enabled = not mic_enabled
+        self.btn_mic.config(text="Микрофон: вкл" if mic_enabled else "Микрофон: выкл")
 
     def append_chat(self, text, sender="Собеседник"):
         self.chat_area.config(state='normal')
@@ -691,6 +771,7 @@ class VoiceChatGUI:
         self.status.config(text="Создание комнаты...", fg="blue")
         self.root.update()
 
+        reset_audio_state()
         future = run_async(start_gate_listen(my_name))
         if future:
             future.add_done_callback(lambda f: self.root.after(0, self.on_gate_ready, f))
@@ -732,6 +813,7 @@ class VoiceChatGUI:
                 lan_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 lan_sock.bind(('0.0.0.0', 0))
                 self.unlock_ui()
+                reset_audio_state()
                 start_audio()
                 threading.Thread(target=self.lan_receive_loop, daemon=True).start()
             except Exception as e:
@@ -751,6 +833,7 @@ class VoiceChatGUI:
             lan_mode = False
             peer_announced = False
 
+            reset_audio_state()
             future = run_async(connect_to_peer(my_name, peer_name))
             if future:
                 future.add_done_callback(lambda f: self.root.after(0, self.on_connected, f))
@@ -817,6 +900,7 @@ class VoiceChatGUI:
             self.status.config(text="LAN Комната создана. Ожидание...", fg="green")
             self.btn_create.config(state='disabled')
             self.btn_create_lan.config(state='disabled')
+            reset_audio_state()
             start_audio()
             self.append_chat("LAN Комната создана. Отправьте тикет.", "Система")
             threading.Thread(target=self.lan_receive_loop, daemon=True).start()
