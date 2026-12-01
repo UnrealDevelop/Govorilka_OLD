@@ -149,6 +149,16 @@ class VoiceChatGUI:
         self.chat_area.config(state='disabled')
         self.chat_area.see(tk.END)
 
+    def copy_ticket(self):
+        ticket = self.entry_ticket.get().strip()
+        if ticket:
+            # Очищаем старый буфер обмена и кладем туда тикет
+            self.root.clipboard_clear()
+            self.root.clipboard_append(ticket)
+            # Обновляем интерфейс, чтобы Windows точно "схватила" текст
+            self.root.update() 
+            self.append_chat("Тикет скопирован в буфер обмена. Можно вставлять!", "Система")
+    
     def create_room(self):
         self.status.config(text="Создание комнаты...", fg="blue")
         self.root.update()
