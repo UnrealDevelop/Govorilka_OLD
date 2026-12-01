@@ -29,7 +29,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller opuslib sounddevice numpy npien
+          pip install pyinstaller opuslib sounddevice numpy warpgate
 
       - name: Build EXE with PyInstaller
         run: pyinstaller --clean --noconfirm p2p_voice_opus.spec
