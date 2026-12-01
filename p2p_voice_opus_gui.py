@@ -201,11 +201,23 @@ async def handle_incoming(pipe, msg):
     process_message(msg)
 
 async def start_gate_listen(name):
-    """Создаёт шлюз и начинает слушать входящие соединения."""
+    """Создаёт шлюз и запускает приём входящих соединений.
+    gate.listen() — долгоживущая корутина: она НЕ завершается, пока шлюз
+    принимает соединения, поэтому ждать её нельзя. Запускаем как фоновую
+    задачу и возвращаем управление сразу."""
     global gate
     gate = Gate(name=name)
-    await gate.listen(handle_incoming)
-    return gate
+    task = asyncio.create_task(gate.listen(handle_incoming))
+    # Даём задаче сделать первый шаг: если инициализация упадёт
+    # (например, снова не хватает файлов в бандле), исключение
+    # дойдёт до on_gate_ready и будет показано в GUI.
+    await asyncio.sleep(0.25)
+    if task.done():
+        exc = task.exception()
+        if exc:
+            raise exc
+    return task
+
 
 async def connect_to_peer(my_name, peer_name):
     """Подключается к собеседнику по имени (режим connect)."""
