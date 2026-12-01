@@ -8,6 +8,7 @@ import sounddevice as sd
 import npien
 import opuslib
 import sys
+import socket # <-- ДОБАВЛЕНО для локального режима
 
 # ---------- аудио-конфиг ----------
 SAMPLE_RATE = 16000
@@ -18,14 +19,20 @@ DTYPE = 'int16'
 OPUS_BITRATE = 24000
 TEXT_PREFIX = b"TEXT:"
 ROOM_ID = "default_voice_room"
+LAN_PORT = 55555 # <-- Порт для локального режима
 
 # ---------- глобальное состояние ----------
 incoming_audio = queue.Queue(maxsize=50)
 gui_incoming_text = queue.Queue()
 running = True
 audio_started = False
-in_stream = None  # <-- ИСПРАВЛЕНО: делаем глобальными
-out_stream = None # <-- ИСПРАВЛЕНО: делаем глобальными
+in_stream = None
+out_stream = None
+
+# Переменные для LAN режима
+lan_sock = None
+lan_peer = None
+lan_mode = False
 
 # ---------- инициализация кодека ----------
 encoder = opuslib.Encoder(SAMPLE_RATE, CHANNELS, opuslib.APPLICATION_VOIP)
@@ -34,12 +41,38 @@ try: encoder.vbr = True
 except: pass
 decoder = opuslib.Decoder(SAMPLE_RATE, CHANNELS)
 
+# ---------- сетевые функции ----------
+def get_local_ip():
+    """Узнаем наш локальный IP-адрес (например, 192.168.1.10)"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(('8.8.8.8', 80))
+        ip = s.getsockname()[0]
+    except Exception:
+        ip = '127.0.0.1'
+    finally:
+        s.close()
+    return ip
+
+def net_send(data):
+    """Универсальная отправка: либо LAN, либо через npien"""
+    if lan_mode and lan_peer:
+        try:
+            lan_sock.sendto(data, lan_peer)
+        except Exception:
+            pass
+    else:
+        try:
+            npien.send(data)
+        except Exception:
+            pass
+
 # ---------- аудио-колбэки ----------
 def audio_send_callback(indata, frames, time_info, status):
     if status: print(status, file=sys.stderr)
     try:
         packet = encoder.encode(indata.tobytes(), BLOCK_SAMPLES)
-        npien.send(packet)
+        net_send(packet) # <-- ИСПОЛЬЗУЕМ УНИВЕРСАЛЬНУЮ ОТПРАВКУ
     except Exception:
         pass
 
@@ -61,12 +94,30 @@ def audio_play_callback(outdata, frames, time_info, status):
 
 # ---------- сетевой цикл ----------
 def audio_receive_loop():
+    global lan_peer
     while running:
-        try:
-            data, _ = npien.receive(timeout=0.5)
-        except Exception:
-            continue
+        data = None
         
+        # Получаем данные в зависимости от режима
+        if lan_mode and lan_sock:
+            try:
+                lan_sock.settimeout(0.5)
+                data, addr = lan_sock.recvfrom(65536)
+                if lan_peer is None:
+                    lan_peer = addr # Запоминаем адрес отправителя, если мы "сервер"
+            except socket.timeout:
+                continue
+            except Exception:
+                continue
+        else:
+            try:
+                data, _ = npien.receive(timeout=0.5)
+            except Exception:
+                continue
+        
+        if not data:
+            continue
+            
         if data.startswith(TEXT_PREFIX):
             text = data[len(TEXT_PREFIX):].decode('utf-8', errors='replace')
             gui_incoming_text.put(text)
@@ -81,7 +132,7 @@ def audio_receive_loop():
             except: pass
 
 def start_audio():
-    global audio_started, in_stream, out_stream # <-- ИСПРАВЛЕНО: объявляем global
+    global audio_started, in_stream, out_stream
     if audio_started: return
     audio_started = True
     
@@ -96,7 +147,7 @@ class VoiceChatGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("Govorilka")
-        self.root.geometry("550x600")
+        self.root.geometry("600x600")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         
         npien.set_appid("voice_chat_3p_gui")
@@ -105,18 +156,20 @@ class VoiceChatGUI:
         top_frame = tk.Frame(root, pady=10)
         top_frame.pack(fill=tk.X, padx=10)
         
-        self.btn_create = tk.Button(top_frame, text="Создать комнату", command=self.create_room)
-        self.btn_create.pack(side=tk.LEFT, padx=(0, 10))
+        self.btn_create = tk.Button(top_frame, text="Создать (Интернет)", command=self.create_room)
+        self.btn_create.pack(side=tk.LEFT, padx=(0, 5))
+        
+        # НОВАЯ КНОПКА ДЛЯ ЛОКАЛЬНОЙ СЕТИ
+        self.btn_create_lan = tk.Button(top_frame, text="Создать (LAN)", fg="blue", command=self.create_lan_room)
+        self.btn_create_lan.pack(side=tk.LEFT, padx=(0, 10))
         
         tk.Label(top_frame, text="Тикет:").pack(side=tk.LEFT)
         self.entry_ticket = tk.Entry(top_frame)
         self.entry_ticket.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
         
-        # АВТОВЫДЕЛЕНИЕ: как только вы кликните по полю, весь текст выделится (удобно для Ctrl+C)
         self.entry_ticket.bind("<FocusIn>", lambda e: self.entry_ticket.select_range(0, tk.END))
-        self.setup_clipboard_bindings(self.entry_ticket)  # <-- ДОБАВИТЬ
+        self.setup_clipboard_bindings(self.entry_ticket)
         
-        # НОВАЯ КНОПКА для надежного копирования
         self.btn_copy = tk.Button(top_frame, text="Копировать", command=self.copy_ticket)
         self.btn_copy.pack(side=tk.LEFT, padx=(0, 5))
         
@@ -131,12 +184,12 @@ class VoiceChatGUI:
         bottom_frame = tk.Frame(root, pady=10)
         bottom_frame.pack(fill=tk.X, padx=10)
         
-        self.entry_msg = tk.Entry(bottom_frame, font=("Arial", 10))
+        self.entry_msg = tk.Entry(bottom_frame, font=("Arial", 10), state='disabled')
         self.entry_msg.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
         self.entry_msg.bind("<Return>", lambda e: self.send_message())
-        self.setup_clipboard_bindings(self.entry_msg)     # <-- ДОБАВИТЬ
+        self.setup_clipboard_bindings(self.entry_msg)
         
-        self.btn_send = tk.Button(bottom_frame, text="Отправить", command=self.send_message)
+        self.btn_send = tk.Button(bottom_frame, text="Отправить", command=self.send_message, state='disabled')
         self.btn_send.pack(side=tk.RIGHT)
         
         # --- Статус бар ---
@@ -154,49 +207,43 @@ class VoiceChatGUI:
     def copy_ticket(self):
         ticket = self.entry_ticket.get().strip()
         if ticket:
-            # Очищаем старый буфер обмена и кладем туда тикет
             self.root.clipboard_clear()
             self.root.clipboard_append(ticket)
-            # Обновляем интерфейс, чтобы Windows точно "схватила" текст
             self.root.update() 
-            self.append_chat("Тикет скопирован в буфер обмена. Можно вставлять!", "Система")
+            self.append_chat("Тикет скопирован в буфер обмена.", "Система")
 
     def setup_clipboard_bindings(self, widget):
-        # Привязываем обработчик ко всем нажатиям Ctrl+...
         widget.bind("<Control-KeyPress>", self.handle_clipboard_shortcuts)
 
     def handle_clipboard_shortcuts(self, event):
-        # На Windows коды клавиш (keycode) не зависят от раскладки
-        # 86 = V, 67 = C, 88 = X, 65 = A
-        if event.keycode == 86:  # Ctrl + V (Вставка)
+        if event.keycode == 86:  # V
             try:
                 text = self.root.clipboard_get()
                 if event.widget.selection_present():
                     event.widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
                 event.widget.insert(tk.INSERT, text)
-            except tk.TclError:
-                pass # Буфер обмена пуст
-            return "break" # Блокируем стандартное поведение (чтобы не дублировалось)
-            
-        elif event.keycode == 67:  # Ctrl + C (Копирование)
+            except tk.TclError: pass
+            return "break"
+        elif event.keycode == 67:  # C
             if event.widget.selection_present():
                 self.root.clipboard_clear()
                 self.root.clipboard_append(event.widget.selection_get())
             return "break"
-            
-        elif event.keycode == 88:  # Ctrl + X (Вырезать)
+        elif event.keycode == 88:  # X
             if event.widget.selection_present():
                 self.root.clipboard_clear()
                 self.root.clipboard_append(event.widget.selection_get())
                 event.widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
             return "break"
-            
-        elif event.keycode == 65:  # Ctrl + A (Выделить всё)
+        elif event.keycode == 65:  # A
             event.widget.select_range(0, tk.END)
             event.widget.icursor(tk.END)
             return "break"
-    
+
     def create_room(self):
+        """Создание комнаты через интернет (npien)"""
+        global lan_mode
+        lan_mode = False
         self.status.config(text="Создание комнаты...", fg="blue")
         self.root.update()
         try:
@@ -204,53 +251,101 @@ class VoiceChatGUI:
             ticket = npien.create_ticket(ROOM_ID)
             self.entry_ticket.delete(0, tk.END)
             self.entry_ticket.insert(0, ticket)
-            self.status.config(text="Комната создана. Ожидание подключений...", fg="green")
+            self.status.config(text="Комната создана (Интернет).", fg="green")
             self.btn_create.config(state='disabled')
+            self.btn_create_lan.config(state='disabled')
             start_audio()
-            self.append_chat("Комната создана. Отправьте тикет другим участникам.", "Система")
+            self.append_chat("Комната создана. Отправьте тикет.", "Система")
         except Exception as e:
             self.status.config(text="Ошибка", fg="red")
             messagebox.showerror("Ошибка", f"Не удалось создать комнату: {e}")
 
+    def create_lan_room(self):
+        """Создание локальной комнаты (прямой UDP)"""
+        global lan_sock, lan_mode, lan_peer
+        try:
+            lan_mode = True
+            lan_peer = None # Ждем, пока кто-то постучится
+            lan_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            lan_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            lan_sock.bind(('0.0.0.0', LAN_PORT))
+            
+            ip = get_local_ip()
+            ticket = f"LAN:{ip}:{LAN_PORT}"
+            self.entry_ticket.delete(0, tk.END)
+            self.entry_ticket.insert(0, ticket)
+            self.status.config(text="LAN Комната создана. Ожидание...", fg="green")
+            self.btn_create.config(state='disabled')
+            self.btn_create_lan.config(state='disabled')
+            start_audio()
+            self.append_chat("LAN Комната создана. Отправьте тикет по локальной сети.", "Система")
+        except Exception as e:
+            self.status.config(text="Ошибка", fg="red")
+            messagebox.showerror("Ошибка LAN", f"Не удалось открыть порт: {e}")
+
     def join_room(self):
-       # ticket = self.entry_ticket.get().strip()
-       # if not ticket:
-       #     messagebox.showwarning("Внимание", "Введите тикет для подключения.")
-       #     return
+        global lan_sock, lan_mode, lan_peer
+        ticket = self.entry_ticket.get().strip()
+        if not ticket:
+            messagebox.showwarning("Внимание", "Введите тикет для подключения.")
+            return
         
         self.status.config(text="Подключение...", fg="blue")
         self.btn_join.config(state='disabled')
         self.btn_create.config(state='disabled')
+        self.btn_create_lan.config(state='disabled')
         
-        def do_connect():
+        if ticket.startswith("LAN:"):
+            # --- ЛОКАЛЬНЫЙ РЕЖИМ ---
             try:
-                npien.connect(ROOM_ID, ticket=ticket)
-                self.root.after(0, self.on_connected)
-            except Exception as e:
-                self.root.after(0, lambda: self.on_connect_error(e))
+                parts = ticket.split(":")
+                ip = parts[1]
+                port = int(parts[2])
                 
-        threading.Thread(target=do_connect, daemon=True).start()
+                lan_mode = True
+                lan_peer = (ip, port)
+                lan_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                lan_sock.bind(('0.0.0.0', 0)) # Случайный порт для ответов
+                
+                self.on_connected()
+            except Exception as e:
+                self.on_connect_error(e)
+        else:
+            # --- ИНТЕРНЕТ РЕЖИМ (npien) ---
+            lan_mode = False
+            def do_connect():
+                try:
+                    npien.connect(ROOM_ID, ticket=ticket)
+                    self.root.after(0, self.on_connected)
+                except Exception as e:
+                    self.root.after(0, lambda: self.on_connect_error(e))
+                    
+            threading.Thread(target=do_connect, daemon=True).start()
 
     def on_connected(self):
         self.status.config(text="Подключено", fg="green")
         self.append_chat("Соединение установлено.", "Система")
+        self.btn_send.config(state='normal')      
+        self.entry_msg.config(state='normal')     
         start_audio()
 
     def on_connect_error(self, e):
         self.status.config(text="Ошибка подключения", fg="red")
         self.btn_join.config(state='normal')
         self.btn_create.config(state='normal')
+        self.btn_create_lan.config(state='normal')
         messagebox.showerror("Ошибка", f"Не удалось подключиться: {e}")
 
     def send_message(self):
         msg = self.entry_msg.get().strip()
-        if msg:
-            try:
-                npien.send(TEXT_PREFIX + msg.encode('utf-8'))
-                self.append_chat(msg, "Вы")
-                self.entry_msg.delete(0, tk.END)
-            except Exception as e:
-                messagebox.showerror("Ошибка", f"Не удалось отправить: {e}")
+        if not msg:
+            return
+        try:
+            net_send(TEXT_PREFIX + msg.encode('utf-8')) # <-- ИСПОЛЬЗУЕМ УНИВЕРСАЛЬНУЮ ОТПРАВКУ
+            self.append_chat(msg, "Вы")
+            self.entry_msg.delete(0, tk.END)
+        except Exception as e:
+            self.append_chat("Не удалось отправить сообщение (нет соединения).", "Система")
 
     def update_gui(self):
         while True:
