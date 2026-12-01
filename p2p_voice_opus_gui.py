@@ -5,20 +5,29 @@ import threading
 import queue
 import numpy as np
 import sounddevice as sd
-import npien
 import opuslib
 import sys
 import socket
+import asyncio
+import uuid
+
+from warpgate import Gate, TCP, peer
+
+try:
+    from warpgate import UDP
+except ImportError:
+    UDP = None  # UDP-константа есть не во всех версиях; для голоса она предпочтительна
+
+TRANSPORT = UDP if UDP is not None else TCP
 
 # ---------- аудио-конфиг ----------
 SAMPLE_RATE = 16000
 CHANNELS = 1
 BLOCK_MS = 20
-BLOCK_SAMPLES = SAMPLE_RATE * BLOCK_MS // 1000  # 320
+BLOCK_SAMPLES = SAMPLE_RATE * BLOCK_MS // 1000
 DTYPE = 'int16'
 OPUS_BITRATE = 24000
 TEXT_PREFIX = b"TEXT:"
-ROOM_ID = "default_voice_room"
 LAN_PORT = 55555
 
 # ---------- настройки джиттер-буфера ----------
@@ -26,12 +35,12 @@ JITTER_MAX = 8          # максимум пакетов в буфере (160 �
 PREBUFFER_PACKETS = 2   # минимум для старта проигрывания (40 мс)
 
 # ---------- глобальное состояние ----------
-jitter_buffer = queue.Queue(maxsize=JITTER_MAX)   # только аудио-пакеты
+jitter_buffer = queue.Queue(maxsize=JITTER_MAX)
 gui_incoming_text = queue.Queue()
 gui_events = queue.Queue()
 running = True
 audio_started = False
-playback_started = False     # <-- запущено ли проигрывание (после пребуфера)
+playback_started = False
 peer_announced = False
 in_stream = None
 out_stream = None
@@ -40,12 +49,40 @@ lan_sock = None
 lan_peer = None
 lan_mode = False
 
+# ---------- состояние Warpgate ----------
+async_loop = None
+gate = None
+link = None
+
 # ---------- инициализация кодека ----------
 encoder = opuslib.Encoder(SAMPLE_RATE, CHANNELS, opuslib.APPLICATION_VOIP)
 encoder.bitrate = OPUS_BITRATE
-try: encoder.vbr = True
-except: pass
+try:
+    encoder.vbr = True
+except Exception:
+    pass
 decoder = opuslib.Decoder(SAMPLE_RATE, CHANNELS)
+
+# ---------- асинхронный раннер ----------
+def start_asyncio_loop():
+    """Запускает цикл asyncio в отдельном потоке."""
+    global async_loop
+    async_loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(async_loop)
+    async_loop.run_forever()
+
+def run_async(coro):
+    """Безопасно запускает корутину из главного потока (Tkinter)."""
+    if async_loop is None:
+        return None
+    return asyncio.run_coroutine_threadsafe(coro, async_loop)
+
+def stop_asyncio_loop():
+    if async_loop is not None:
+        try:
+            async_loop.call_soon_threadsafe(async_loop.stop)
+        except Exception:
+            pass
 
 # ---------- сетевые функции ----------
 def get_local_ip():
@@ -60,34 +97,55 @@ def get_local_ip():
     return ip
 
 def net_send(data):
+    """Универсальная отправка: LAN через сокет, Интернет через warpgate."""
     if lan_mode and lan_peer:
         try:
             lan_sock.sendto(data, lan_peer)
-        except Exception:
-            pass
+        except Exception as e:
+            print("LAN send error:", e, file=sys.stderr)
     else:
+        if link is not None:
+            try:
+                run_async(link.send(data))
+            except Exception as e:
+                print("Warpgate send error:", e, file=sys.stderr)
+        # link ещё None: в listen-режиме канал появляется после первого
+        # входящего пакета собеседника — до этого отправить некуда.
+
+def feed_jitter(data):
+    """Кладёт пакет в джиттер-буфер с вытеснением старейшего при переполнении."""
+    try:
+        jitter_buffer.put_nowait(data)
+    except queue.Full:
         try:
-            npien.send(data)
-        except Exception:
+            jitter_buffer.get_nowait()
+        except queue.Empty:
             pass
+        try:
+            jitter_buffer.put_nowait(data)
+        except queue.Full:
+            pass
+
+def process_message(data):
+    """Разбирает входящее сообщение: текст — в GUI, аудио — в джиттер-буфер."""
+    if data.startswith(TEXT_PREFIX):
+        text = data[len(TEXT_PREFIX):].decode('utf-8', errors='replace')
+        gui_incoming_text.put(text)
+    else:
+        feed_jitter(data)
 
 # ---------- аудио-колбэки ----------
 def audio_send_callback(indata, frames, time_info, status):
     if status:
         print(f"Mic: {status}", file=sys.stderr)
     try:
-        # Используем ФАКТИЧЕСКОЕ число кадров, не константу
         packet = encoder.encode(indata.tobytes(), frames)
         net_send(packet)
-    except Exception:
-        pass
+    except Exception as e:
+        print("Encoder error:", e, file=sys.stderr)
 
 def audio_play_callback(outdata, frames, time_info, status):
-    """
-    Джиттер-буфер: один пакет на выход, тишина при underrun.
-    """
     global playback_started
-
     if status:
         print(f"Speaker: {status}", file=sys.stderr)
 
@@ -99,20 +157,19 @@ def audio_play_callback(outdata, frames, time_info, status):
             outdata.fill(0)
             return
 
-    # Overrun: если буфер переполнен — выбрасываем старейшие, чтобы не копить задержку
+    # Overrun: выбрасываем старейшие, чтобы не копить задержку
     while jitter_buffer.qsize() > JITTER_MAX - 1:
-        try: jitter_buffer.get_nowait()
-        except queue.Empty: break
+        try:
+            jitter_buffer.get_nowait()
+        except queue.Empty:
+            break
 
-    # Берём РОВНО один пакет
     try:
         packet = jitter_buffer.get_nowait()
     except queue.Empty:
-        # Underrun — выдаём тишину, не пропускаем callback
         outdata.fill(0)
         return
 
-    # Декодируем с запасом по размеру (5760 = максимальный Opus-фрейм при 48 кГц)
     try:
         pcm_bytes = decoder.decode(packet, 5760)
         samples = np.frombuffer(pcm_bytes, dtype=np.int16)
@@ -120,7 +177,6 @@ def audio_play_callback(outdata, frames, time_info, status):
         outdata.fill(0)
         return
 
-    # Подгоняем длину под frames (обычно совпадает)
     if samples.size == frames:
         out = samples
     elif samples.size < frames:
@@ -131,57 +187,67 @@ def audio_play_callback(outdata, frames, time_info, status):
 
     outdata[:] = out.reshape(-1, CHANNELS)
 
-# ---------- сетевой цикл ----------
-def audio_receive_loop():
-    global lan_peer, peer_announced
-    while running:
-        data = None
+# ---------- асинхронные обработчики Warpgate ----------
+async def handle_incoming(pipe, msg):
+    """Обработчик listen-режима. Warpgate сам читает сообщения и передаёт
+    их сюда по одному — итерировать pipe здесь НЕ нужно."""
+    global link, peer_announced
+    link = pipe  # запоминаем канал для net_send()
 
-        if lan_mode and lan_sock:
-            try:
-                lan_sock.settimeout(0.5)
-                data, addr = lan_sock.recvfrom(65536)
-                if lan_peer is None:
-                    lan_peer = addr
-            except socket.timeout:
-                continue
-            except Exception:
-                continue
-        else:
-            try:
-                data, _ = npien.receive(timeout=0.5)
-            except Exception:
-                continue
+    if not peer_announced:
+        peer_announced = True
+        gui_events.put("peer_connected")
 
-        if not data:
-            continue
+    process_message(msg)
 
-        if not peer_announced:
-            peer_announced = True
-            gui_events.put("peer_connected")
+async def start_gate_listen(name):
+    """Создаёт шлюз и начинает слушать входящие соединения."""
+    global gate
+    gate = Gate(name=name)
+    await gate.listen(handle_incoming)
+    return gate
 
-        if data.startswith(TEXT_PREFIX):
-            text = data[len(TEXT_PREFIX):].decode('utf-8', errors='replace')
-            gui_incoming_text.put(text)
-            continue
+async def connect_to_peer(my_name, peer_name):
+    """Подключается к собеседнику по имени (режим connect)."""
+    global gate, link
+    gate = Gate(name=my_name)
+    link = await gate.connect(
+        peer.find(peer_name),
+        transport=TRANSPORT,
+    )
+    if link is None:
+        # Так Warpgate сообщает о неудачном пробое — это НЕ исключение
+        raise RuntimeError(
+            "Пробой не удался: ни один плагин не сработал "
+            "(проверьте брандмауэр и NAT обеих сторон)"
+        )
+    print("Соединение установлено через плагин:", link.winner_plugin)
+    gui_events.put(f"plugin:{link.winner_plugin}")
 
-        # Аудио-пакет — кладём в джиттер-буфер
-        try:
-            jitter_buffer.put_nowait(data)
-        except queue.Full:
-            # Джиттер-буфер переполнен — выбрасываем старейший и кладём свежий
-            try: jitter_buffer.get_nowait()
-            except queue.Empty: pass
-            try: jitter_buffer.put_nowait(data)
-            except queue.Full: pass
+    # Читаем входящие сообщения из установленного соединения
+    asyncio.create_task(read_from_link(link))
+    return link
+
+async def read_from_link(pipe):
+    """Чтение данных из соединения (режим connect)."""
+    global peer_announced
+    if not peer_announced:
+        peer_announced = True
+        gui_events.put("peer_connected")
+
+    try:
+        async for msg in pipe:
+            process_message(msg)
+    except Exception as e:
+        print("read_from_link error:", e, file=sys.stderr)
 
 def start_audio():
     global audio_started, in_stream, out_stream, playback_started
-    if audio_started: return
+    if audio_started:
+        return
     audio_started = True
-    playback_started = False   # ждём пребуфер
+    playback_started = False
 
-    # latency='low' — Windows не будет добавлять собственный большой буфер
     in_stream = sd.InputStream(
         samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE,
         blocksize=BLOCK_SAMPLES, latency='low',
@@ -194,21 +260,24 @@ def start_audio():
     )
     in_stream.start()
     out_stream.start()
-    threading.Thread(target=audio_receive_loop, daemon=True).start()
 
 # ---------- GUI ----------
 class VoiceChatGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("Govorilka")
-        self.root.geometry("600x600")
+        self.root.title("Govorilka (Warpgate)")
+        self.root.geometry("650x650")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.ui_unlocked = False
 
-        npien.set_appid("voice_chat_3p_gui")
-
         top_frame = tk.Frame(root, pady=10)
         top_frame.pack(fill=tk.X, padx=10)
+
+        # Случайное имя вместо зашитого user_a: имена глобальные (namebump)
+        tk.Label(top_frame, text="Ваше имя:").pack(side=tk.LEFT)
+        self.entry_my_name = tk.Entry(top_frame, width=15)
+        self.entry_my_name.pack(side=tk.LEFT, padx=(0, 10))
+        self.entry_my_name.insert(0, f"user-{uuid.uuid4().hex[:6]}")
 
         self.btn_create = tk.Button(top_frame, text="Создать (Интернет)", command=self.create_room)
         self.btn_create.pack(side=tk.LEFT, padx=(0, 5))
@@ -216,17 +285,22 @@ class VoiceChatGUI:
         self.btn_create_lan = tk.Button(top_frame, text="Создать (LAN)", fg="blue", command=self.create_lan_room)
         self.btn_create_lan.pack(side=tk.LEFT, padx=(0, 10))
 
-        tk.Label(top_frame, text="Тикет:").pack(side=tk.LEFT)
-        self.entry_ticket = tk.Entry(top_frame)
-        self.entry_ticket.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
-        self.entry_ticket.bind("<FocusIn>", lambda e: self.entry_ticket.select_range(0, tk.END))
-        self.setup_clipboard_bindings(self.entry_ticket)
-
-        self.btn_copy = tk.Button(top_frame, text="Копировать", command=self.copy_ticket)
-        self.btn_copy.pack(side=tk.LEFT, padx=(0, 5))
+        tk.Label(top_frame, text="Имя собеседника:").pack(side=tk.LEFT)
+        self.entry_peer_name = tk.Entry(top_frame, width=15)
+        self.entry_peer_name.pack(side=tk.LEFT, padx=5)
 
         self.btn_join = tk.Button(top_frame, text="Подключиться", command=self.join_room)
         self.btn_join.pack(side=tk.LEFT)
+
+        # Поле для LAN-тикета
+        lan_frame = tk.Frame(root, pady=5)
+        lan_frame.pack(fill=tk.X, padx=10)
+        tk.Label(lan_frame, text="LAN Тикет:").pack(side=tk.LEFT)
+        self.entry_ticket = tk.Entry(lan_frame)
+        self.entry_ticket.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+        self.setup_clipboard_bindings(self.entry_ticket)
+        self.btn_copy = tk.Button(lan_frame, text="Копировать", command=self.copy_ticket)
+        self.btn_copy.pack(side=tk.LEFT)
 
         self.chat_area = scrolledtext.ScrolledText(root, state='disabled', wrap=tk.WORD, font=("Arial", 10))
         self.chat_area.pack(padx=10, pady=10, fill=tk.BOTH, expand=True)
@@ -268,7 +342,7 @@ class VoiceChatGUI:
             self.root.clipboard_clear()
             self.root.clipboard_append(ticket)
             self.root.update()
-            self.append_chat("Тикет скопирован в буфер обмена.", "Система")
+            self.append_chat("Тикет скопирован.", "Система")
 
     def setup_clipboard_bindings(self, widget):
         widget.bind("<Control-KeyPress>", self.handle_clipboard_shortcuts)
@@ -280,7 +354,8 @@ class VoiceChatGUI:
                 if event.widget.selection_present():
                     event.widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
                 event.widget.insert(tk.INSERT, text)
-            except tk.TclError: pass
+            except tk.TclError:
+                pass
             return "break"
         elif event.keycode == 67:
             if event.widget.selection_present():
@@ -298,28 +373,119 @@ class VoiceChatGUI:
             event.widget.icursor(tk.END)
             return "break"
 
+    # ---------- Интернет-режим (Warpgate) ----------
     def create_room(self):
-        global lan_mode, peer_announced, playback_started
+        global lan_mode, peer_announced, playback_started, gate, link
+        my_name = self.entry_my_name.get().strip()
+        if not my_name:
+            messagebox.showwarning("Внимание", "Введите ваше имя.")
+            return
+
         lan_mode = False
         peer_announced = False
         playback_started = False
+        link = None
         self.ui_unlocked = False
         self.status.config(text="Создание комнаты...", fg="blue")
         self.root.update()
+
+        future = run_async(start_gate_listen(my_name))
+        if future:
+            future.add_done_callback(lambda f: self.root.after(0, self.on_gate_ready, f))
+
+    def on_gate_ready(self, future):
         try:
-            npien.listen(ROOM_ID)
-            npien.advsecure()  # <-- ВКЛЮЧАЕМ ШИФРОВАНИЕ
-            ticket = npien.create_ticket(ROOM_ID)
-            self.entry_ticket.delete(0, tk.END)
-            self.entry_ticket.insert(0, ticket)
-            self.status.config(text="Комната создана (Интернет). Ожидание...", fg="green")
+            future.result()
+            my_name = self.entry_my_name.get().strip()
+            self.status.config(text=f"Комната создана. Ждём подключения к '{my_name}'...", fg="green")
             self.btn_create.config(state='disabled')
             self.btn_create_lan.config(state='disabled')
             start_audio()
-            self.append_chat("Комната создана. Отправьте тикет.", "Система")
+            self.append_chat(
+                f"Комната создана. Сообщите собеседнику ваше имя: {my_name}. "
+                f"Первое сообщение он пришлёт вам — после этого канал откроется.",
+                "Система"
+            )
         except Exception as e:
             self.status.config(text="Ошибка", fg="red")
             messagebox.showerror("Ошибка", f"Не удалось создать комнату: {e}")
+
+    def join_room(self):
+        global lan_mode, lan_peer, lan_sock, peer_announced, playback_started, link
+        my_name = self.entry_my_name.get().strip()
+        peer_name = self.entry_peer_name.get().strip()
+        ticket = self.entry_ticket.get().strip()
+
+        if ticket.startswith("LAN:"):
+            # --- LAN-режим ---
+            if not ticket:
+                pass
+            try:
+                parts = ticket.split(":")
+                ip = parts[1]
+                port = int(parts[2])
+                lan_mode = True
+                peer_announced = True
+                lan_peer = (ip, port)
+                lan_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                lan_sock.bind(('0.0.0.0', 0))
+                self.unlock_ui()
+                start_audio()
+                threading.Thread(target=self.lan_receive_loop, daemon=True).start()
+            except Exception as e:
+                self.on_connect_error(e)
+        else:
+            # --- Интернет-режим (Warpgate) ---
+            if not my_name or not peer_name:
+                messagebox.showwarning("Внимание", "Введите ваше имя и имя собеседника.")
+                return
+
+            self.status.config(text="Подключение...", fg="blue")
+            self.btn_join.config(state='disabled')
+            self.btn_create.config(state='disabled')
+            self.btn_create_lan.config(state='disabled')
+            self.ui_unlocked = False
+            playback_started = False
+            lan_mode = False
+            peer_announced = False
+            link = None
+
+            future = run_async(connect_to_peer(my_name, peer_name))
+            if future:
+                future.add_done_callback(lambda f: self.root.after(0, self.on_connected, f))
+
+    def lan_receive_loop(self):
+        """Чтение данных из LAN-сокета."""
+        global lan_peer
+        while running and lan_mode:
+            try:
+                lan_sock.settimeout(0.5)
+                data, addr = lan_sock.recvfrom(65536)
+                if lan_peer is None:
+                    lan_peer = addr
+                if not peer_announced:
+                    gui_events.put("peer_connected")
+                process_message(data)
+            except socket.timeout:
+                continue
+            except Exception as e:
+                print("LAN recv error:", e, file=sys.stderr)
+                continue
+
+    def on_connected(self, future):
+        try:
+            future.result()
+            self.unlock_ui()
+            start_audio()
+        except Exception as e:
+            self.on_connect_error(e)
+
+    def on_connect_error(self, e):
+        self.status.config(text="Ошибка подключения", fg="red")
+        self.btn_join.config(state='normal')
+        self.btn_create.config(state='normal')
+        self.btn_create_lan.config(state='normal')
+        messagebox.showerror("Ошибка", f"Не удалось подключиться: {e}")
 
     def create_lan_room(self):
         global lan_sock, lan_mode, lan_peer, peer_announced, playback_started
@@ -342,62 +508,10 @@ class VoiceChatGUI:
             self.btn_create_lan.config(state='disabled')
             start_audio()
             self.append_chat("LAN Комната создана. Отправьте тикет.", "Система")
+            threading.Thread(target=self.lan_receive_loop, daemon=True).start()
         except Exception as e:
             self.status.config(text="Ошибка", fg="red")
             messagebox.showerror("Ошибка LAN", f"Не удалось открыть порт: {e}")
-
-    def join_room(self):
-        global lan_sock, lan_mode, lan_peer, peer_announced, playback_started
-        ticket = self.entry_ticket.get().strip()
-        if not ticket:
-            messagebox.showwarning("Внимание", "Введите тикет для подключения.")
-            return
-
-        self.status.config(text="Подключение...", fg="blue")
-        self.btn_join.config(state='disabled')
-        self.btn_create.config(state='disabled')
-        self.btn_create_lan.config(state='disabled')
-        self.ui_unlocked = False
-        playback_started = False
-
-        if ticket.startswith("LAN:"):
-            try:
-                parts = ticket.split(":")
-                ip = parts[1]
-                port = int(parts[2])
-                lan_mode = True
-                peer_announced = True
-                lan_peer = (ip, port)
-                lan_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                lan_sock.bind(('0.0.0.0', 0))
-                self.unlock_ui()
-                start_audio()
-            except Exception as e:
-                self.on_connect_error(e)
-        else:
-            lan_mode = False
-            peer_announced = False
-
-            def do_connect():
-                try:
-                    npien.advsecure()  # <-- ВКЛЮЧАЕМ ШИФРОВАНИЕ
-                    npien.connect(ROOM_ID, ticket=ticket)
-                    self.root.after(0, self.on_connected)
-                except Exception as e:
-                    self.root.after(0, lambda: self.on_connect_error(e))
-
-            threading.Thread(target=do_connect, daemon=True).start()
-
-    def on_connected(self):
-        self.unlock_ui()
-        start_audio()
-
-    def on_connect_error(self, e):
-        self.status.config(text="Ошибка подключения", fg="red")
-        self.btn_join.config(state='normal')
-        self.btn_create.config(state='normal')
-        self.btn_create_lan.config(state='normal')
-        messagebox.showerror("Ошибка", f"Не удалось подключиться: {e}")
 
     def send_message(self):
         msg = self.entry_msg.get().strip()
@@ -407,7 +521,8 @@ class VoiceChatGUI:
             net_send(TEXT_PREFIX + msg.encode('utf-8'))
             self.append_chat(msg, "Вы")
             self.entry_msg.delete(0, tk.END)
-        except Exception:
+        except Exception as e:
+            print("send_message error:", e, file=sys.stderr)
             self.append_chat("Не удалось отправить сообщение.", "Система")
 
     def update_gui(self):
@@ -422,6 +537,8 @@ class VoiceChatGUI:
                 ev = gui_events.get_nowait()
                 if ev == "peer_connected":
                     self.unlock_ui()
+                elif ev.startswith("plugin:"):
+                    self.append_chat(f"Соединение установлено через плагин: {ev.split(':', 1)[1]}", "Система")
             except queue.Empty:
                 break
         self.root.after(100, self.update_gui)
@@ -429,9 +546,12 @@ class VoiceChatGUI:
     def on_close(self):
         global running
         running = False
+        stop_asyncio_loop()
         self.root.destroy()
 
 if __name__ == "__main__":
+    # Запускаем asyncio в фоне ДО создания GUI
+    threading.Thread(target=start_asyncio_loop, daemon=True).start()
     root = tk.Tk()
     app = VoiceChatGUI(root)
     root.mainloop()
