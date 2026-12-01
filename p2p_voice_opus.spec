@@ -29,7 +29,7 @@ hiddenimports += collect_submodules("sounddevice")
 # 3) Warpgate сканирует папку warpgate/traversal/plugins как обычную
 #    директорию с файлами, поэтому ей нужны физические .py-файлы:
 #    include_py_files=True копирует их в бандл с сохранением путей.
-for pkg in ("warpgate", "aionetiface", "sidewire"):
+for pkg in ("warpgate", "aionetiface", "sidewire", "namebump"):
     try:
         hiddenimports += collect_submodules(pkg)
         datas += copy_metadata(pkg)
